@@ -7,24 +7,37 @@ rmcs_executor:
       - rmcs_core::controller::planner::TrapezoidPlanner -> belt_right_planner
       - rmcs_core::controller::dart::ManualDispatcher -> manual_dispatcher
       - rmcs_core::controller::dart::CarriageNewController -> carriage_new_controller
+      - rmcs_core::controller::dart::YawNewController -> yaw_new_controller
       - rmcs_core::controller::dart::BeltNewController -> belt_new_controller
       - rmcs_core::controller::dart::TriggerNewController -> trigger_new_controller
+      - rmcs_core::controller::dart::ChassisNewController -> chassis_new_controller
       - rmcs_core::controller::pid::PidController -> carriage_motor_velocity_pid
+      - rmcs_core::controller::pid::PidController -> yaw_motor_angle_pid
+      - rmcs_core::controller::pid::PidController -> yaw_motor_velocity_pid
       - rmcs_core::controller::pid::PidController -> belt_left_velocity_pid
       - rmcs_core::controller::pid::PidController -> belt_right_velocity_pid
+      - rmcs_core::controller::pid::PidController -> chassis_front_left_velocity_pid
+      - rmcs_core::controller::pid::PidController -> chassis_front_right_velocity_pid
+      - rmcs_core::controller::pid::PidController -> chassis_back_left_velocity_pid
+      - rmcs_core::controller::pid::PidController -> chassis_back_right_velocity_pid
       - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
       - rmcs_dart_guidance::v2::BeltActionComponent -> belt_action
       - rmcs_dart_guidance::v2::CarriageActionComponent -> carriage_action
+      - rmcs_dart_guidance::v2::ChassisActionComponent -> chassis_action
       - rmcs_dart_guidance::v2::DartAgent -> dart_agent
       - rmcs_dart_guidance::v2::DartAgentRemoteBridge -> dart_agent_remote_bridge
 
 hardware:
   ros__parameters:
     board_serial: ""
+    imu_swap_axes: false
+    imu_pitch_sign: 1.0
+    imu_roll_sign: 1.0
     # 硬件端口、电机 ID/减速比/方向及微动开关配置已写死在 DartNewLauncher 代码中：
-    #   CAN1: ID1=carriage, ID2=belt_left, ID3=belt_right(reversed), 19:1
+    #   CAN1: ID1=chassis_back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=chassis_back_right
+    #   CAN2: ID1=yaw, ID2=carriage, ID3=chassis_front_left, ID4=chassis_front_right
     #   PWM3: trigger_servo 50Hz (0.0=1900us 发射 ~ 1.0=2050us 锁住)
-    #   GPIO: UART1_RX 上拉、低电平有效
+    #   GPIO: Uart0Tx(ch12)=弹舱微动, SpiI2cSocket1/3/2/4(ch5/7/6/8)=4z底盘左前/右前/左后/右后微动（均上拉、低电平有效）
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CarriageNewController
@@ -49,7 +62,7 @@ carriage_motor_velocity_pid:
     measurement: /dart/carriage_motor/velocity
     setpoint: /dart/carriage_motor/control_velocity
     control: /dart/carriage_motor/control_torque
-    kp: 0.3
+    kp: 1.5
     ki: 0.0
     kd: 0.0
     integral_min: -500.0
@@ -58,13 +71,46 @@ carriage_motor_velocity_pid:
     output_max: 3.0
 
 # ─────────────────────────────────────────────────────────────────────────────
+# YawNewController + 队内 PidController 串级闭环
+#   手动档固定为「左 UP + 右 DOWN」，右摇杆 Y 轴积分更新目标角度，松手即停留在当前角闭环保持；
+#   角度外环（yaw_motor_angle_pid）与速度内环（yaw_motor_velocity_pid）均直接使用队内 PidController。
+# ─────────────────────────────────────────────────────────────────────────────
+yaw_new_controller:
+  ros__parameters:
+    debug_mode: false
+    manual_velocity_sensitivity: 5.0  # 摇杆推到底时目标角变化率 rad/s
+    stick_deadzone: 0.05              # 右摇杆 Y 轴死区
+    yaw_torque_limit: 2.0             # 力矩限幅 N·m（对齐去年 yaw_torque_limit: 2.0）
+
+yaw_motor_angle_pid:
+  ros__parameters:
+    measurement: /dart/yaw_motor/angle
+    setpoint: /dart/yaw_motor/control_angle
+    control: /dart/yaw_motor/control_velocity
+    output_min: -10.0
+    output_max: 10.0
+    kp: 10.0
+    ki: 0.0
+    kd: 0.0
+
+yaw_motor_velocity_pid:
+  ros__parameters:
+    measurement: /dart/yaw_motor/velocity
+    setpoint: /dart/yaw_motor/control_velocity
+    control: /dart/yaw_motor/control_torque
+    output_abs_limit: /dart/yaw_motor/control_torque_limit
+    kp: 1.0                           # 对齐去年 yaw_velocity_pid_controller
+    ki: 0.0
+    kd: 0.0
+
+# ─────────────────────────────────────────────────────────────────────────────
 # TriggerNewController
 #   扳机舵机（Board Pro PWM3）：
 #     /dart/trigger_servo/value ∈ [0.0, 1.0] → 1900 us（发射）~ 2050 us（锁住）
 # ─────────────────────────────────────────────────────────────────────────────
 trigger_new_controller:
   ros__parameters:
-    wheel_always_active: true     # true=任意使能档位均可用滚轮切换扳机；false=仅手动档（待上位机接管后改 false）
+    wheel_always_active: false    # false=仅手控档(UP+MID)用滚轮，MID+MID 自动档由上位机接管；true=全档位滚轮调试
     wheel_invert: false           # 若向最右拨不是正方向（未触发切换），改 true 即可
     wheel_trigger_threshold: 0.75 # 滚轮拨到最右触发切换阈值
     wheel_release_threshold: 0.45 # 滚轮回弹低于此值才允许下一次切换（防抖）
@@ -151,6 +197,57 @@ belt_right_velocity_pid:
     ki: 0.0
     kd: 0.0
 
+# ─────────────────────────────────────────────────────────────────────────────
+# ChassisNewController + 4z 速度闭环
+#   手动档固定为「左 UP + 右 DOWN」，左摇杆 Y 轴同时驱动四根丝杆升降；
+#   非手动档由 ChassisActionComponent 接管寻底标零与 IMU 调平。
+# ─────────────────────────────────────────────────────────────────────────────
+chassis_new_controller:
+  ros__parameters:
+    debug_mode: false
+    manual_velocity_sensitivity: 3.0  # rad/s
+    manual_torque_limit: 1.0          # N·m
+
+chassis_front_left_velocity_pid:
+  ros__parameters:
+    measurement: /dart/chassis/front_left_motor/velocity
+    setpoint: /dart/chassis/front_left_motor/control_velocity
+    control: /dart/chassis/front_left_motor/control_torque
+    output_abs_limit: /dart/chassis/front_left_motor/control_torque_limit
+    kp: 1.0
+    ki: 0.0
+    kd: 0.0
+
+chassis_front_right_velocity_pid:
+  ros__parameters:
+    measurement: /dart/chassis/front_right_motor/velocity
+    setpoint: /dart/chassis/front_right_motor/control_velocity
+    control: /dart/chassis/front_right_motor/control_torque
+    output_abs_limit: /dart/chassis/front_right_motor/control_torque_limit
+    kp: 1.0
+    ki: 0.0
+    kd: 0.0
+
+chassis_back_left_velocity_pid:
+  ros__parameters:
+    measurement: /dart/chassis/back_left_motor/velocity
+    setpoint: /dart/chassis/back_left_motor/control_velocity
+    control: /dart/chassis/back_left_motor/control_torque
+    output_abs_limit: /dart/chassis/back_left_motor/control_torque_limit
+    kp: 1.0
+    ki: 0.0
+    kd: 0.0
+
+chassis_back_right_velocity_pid:
+  ros__parameters:
+    measurement: /dart/chassis/back_right_motor/velocity
+    setpoint: /dart/chassis/back_right_motor/control_velocity
+    control: /dart/chassis/back_right_motor/control_torque
+    output_abs_limit: /dart/chassis/back_right_motor/control_torque_limit
+    kp: 1.0
+    ki: 0.0
+    kd: 0.0
+
 
 value_broadcaster:
   ros__parameters:
@@ -190,6 +287,35 @@ value_broadcaster:
       - /dart/carriage_motor/control_velocity
       - /dart/carriage_motor/angle
       - /dart/carriage_motor/torque
+      # Yaw 轴（CAN2 ID1）
+      - /dart/yaw_motor/angle
+      - /dart/yaw_motor/control_angle
+      - /dart/yaw_motor/velocity
+      - /dart/yaw_motor/control_velocity
+      - /dart/yaw_motor/torque
+      - /dart/yaw_motor/control_torque
+      - /dart/yaw_motor/control_torque_limit
+      # 4z 底盘姿态、四电机状态与底部微动
+      - /dart/chassis/imu/pitch
+      - /dart/chassis/imu/roll
+      - /dart/chassis/imu/pitch_rate
+      - /dart/chassis/imu/roll_rate
+      - /dart/chassis/front_left_motor/angle
+      - /dart/chassis/front_right_motor/angle
+      - /dart/chassis/back_left_motor/angle
+      - /dart/chassis/back_right_motor/angle
+      - /dart/chassis/front_left_motor/velocity
+      - /dart/chassis/front_right_motor/velocity
+      - /dart/chassis/back_left_motor/velocity
+      - /dart/chassis/back_right_motor/velocity
+      - /dart/chassis/front_left_motor/torque
+      - /dart/chassis/front_right_motor/torque
+      - /dart/chassis/back_left_motor/torque
+      - /dart/chassis/back_right_motor/torque
+      - /dart/chassis/front_left_motor/bottom_limit_observed
+      - /dart/chassis/front_right_motor/bottom_limit_observed
+      - /dart/chassis/back_left_motor/bottom_limit_observed
+      - /dart/chassis/back_right_motor/bottom_limit_observed
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 新镖架上位机三件套：
@@ -219,12 +345,45 @@ belt_action:
 
 carriage_action:
   ros__parameters:
-    carriage_home_velocity: 5.0      # 归零向上撞开关
-    carriage_back_off_velocity: 2.0  # 开关触发后退离
+    carriage_home_velocity: 2.0      # 归零向上撞开关（低速提高重复精度）
+    carriage_back_off_velocity: -1.5 # 开关触发后反向退离
     carriage_back_off_distance: 0.1  # 退离距离（退离后即零位）
     carriage_goto_velocity: 20.0     # 定位速度上限
     carriage_goto_gain: 10.0         # P 增益
     carriage_goto_tolerance: 0.02    # 到位置容差
+
+chassis_action:
+  ros__parameters:
+    zero_down_speed: 2.0
+    zero_rollback_speed: 2.0
+    zero_rollback_angle: 12.566
+    zero_hold_ticks: 500
+    level_descend_speed: 0.5
+    upper_soft_limit_angle: 250.0
+    level_settle_ticks: 200
+    level_pitch_tolerance: 0.01
+    level_roll_tolerance: 0.01
+    pitch_offset: 0.0
+    roll_offset: 0.0
+    level_correction_velocity_deadband: 0.02
+    level_pitch_rate_kd: 0.0
+    level_roll_rate_kd: 0.0
+    chassis_velocity_limit: 3.0
+    chassis_torque_limit: 1.0
+    level_pitch_pid_kp: 0.5
+    level_pitch_pid_ki: 0.0
+    level_pitch_pid_kd: 0.0
+    level_pitch_pid_integral_min: -5.0
+    level_pitch_pid_integral_max: 5.0
+    level_pitch_pid_output_min: -2.0
+    level_pitch_pid_output_max: 2.0
+    level_roll_pid_kp: 0.5
+    level_roll_pid_ki: 0.0
+    level_roll_pid_kd: 0.0
+    level_roll_pid_integral_min: -5.0
+    level_roll_pid_integral_max: 5.0
+    level_roll_pid_output_min: -2.0
+    level_roll_pid_output_max: 2.0
 
 dart_agent:
   ros__parameters:

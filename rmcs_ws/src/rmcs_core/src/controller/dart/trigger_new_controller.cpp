@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
@@ -37,7 +38,7 @@ public:
         toggled_value_ = initial_value_;
         register_output("/dart/trigger_servo/value", servo_value_, safe_lock_value_);
 
-        ManualRegistry::add(wheel_always_active_ ? &kManualAlways : &kManualSwitch, this);
+        manual_.emplace(*this, wheel_always_active_ ? kManualAlways : kManualSwitch);
     }
 
     TriggerNewController(const TriggerNewController&) = delete;
@@ -56,31 +57,27 @@ public:
                 "default to safe_lock_value=%.2f",
                 safe_lock_value_);
         }
+        manual_->bind_or_disable();
     }
 
     void update() override {
         double target_value = safe_lock_value_;
 
-        if (manual_active_) {
+        if (manual_->is_manual()) {
+            update_wheel_toggle(manual_->value());
             target_value = toggled_value_;
         } else {
             wheel_pressed_ = false;
-            if (!wheel_always_active_ && cmd_value_.ready() && std::isfinite(*cmd_value_)) {
+            if (!manual_->disabled() && !wheel_always_active_ && cmd_value_.ready()
+                && std::isfinite(*cmd_value_)) {
                 target_value = std::clamp(*cmd_value_, 0.0, 1.0);
             }
         }
 
-        manual_active_ = false;
         *servo_value_ = std::clamp(target_value, 0.0, 1.0);
     }
 
 private:
-    static void on_manual(void* self, const ManualBinding& binding, const StickSnapshot& sticks) {
-        static_cast<TriggerNewController*>(self)->run_manual(binding, sticks);
-    }
-
-    static void on_auto(void* self) { (void)self; }
-
     void load_parameters() {
         get_parameter_or("wheel_always_active", wheel_always_active_, true);
         get_parameter_or("wheel_invert", wheel_invert_, false);
@@ -103,9 +100,7 @@ private:
             wheel_release_threshold_, wheel_trigger_threshold_, initial_value_, safe_lock_value_);
     }
 
-    void run_manual(const ManualBinding& binding, const StickSnapshot& sticks) {
-        manual_active_ = true;
-        const double raw_knob = ManualRegistry::axis_value(binding, sticks);
+    void update_wheel_toggle(double raw_knob) {
         const double signed_knob = wheel_invert_ ? -raw_knob : raw_knob;
 
         if (!wheel_pressed_ && signed_knob >= wheel_trigger_threshold_) {
@@ -119,16 +114,12 @@ private:
         }
     }
 
-    static constexpr ManualOps kOps{
-        &TriggerNewController::on_manual, &TriggerNewController::on_auto};
-
     static constexpr ManualBinding kManualAlways{
         .name = "trigger",
         .left = rmcs_msgs::Switch::UNKNOWN,
         .right = rmcs_msgs::Switch::UNKNOWN,
         .side = StickSide::kLeft,
         .axis = StickAxis::kRotary,
-        .ops = &kOps,
         .any_enabled_switch = true,
     };
 
@@ -138,7 +129,6 @@ private:
         .right = rmcs_msgs::Switch::MIDDLE,
         .side = StickSide::kLeft,
         .axis = StickAxis::kRotary,
-        .ops = &kOps,
         .any_enabled_switch = false,
     };
 
@@ -152,9 +142,9 @@ private:
     double initial_value_{0.0};
     double safe_lock_value_{1.0};
 
-    bool manual_active_{false};
     bool wheel_pressed_{false};
     double toggled_value_{0.0};
+    std::optional<ManualInput> manual_;
 };
 
 } // namespace rmcs_core::controller::dart

@@ -1,6 +1,5 @@
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
+#include <optional>
+#include <utility>
 
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
@@ -13,10 +12,10 @@ namespace rmcs_core::controller::dart {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CarriageNewController
-//   Board Lite 新镖架弹舱电机的执行器。只做一件事：
+//   Board Pro 新镖架弹舱电机的执行器。只做一件事：
 //
 //   把「目标速度」转发给弹舱电机，把「标零请求」转发给硬件层。
-//   手动遥控器档位由 kManual 说明书声明，经 ManualDispatcher 分发。
+//   手动遥控器档位由 kManual 说明书声明，经 ManualDispatcher 广播并由 ManualInput 消费。
 //
 //   不判断到位、不跑归零状态机、不含超时。
 //   归零流程（撞开关 → 退离 → 下行到工作位）由上位机任务层按 tick 推进：
@@ -50,7 +49,7 @@ public:
         register_input("/dart/carriage_motor/calibrate_request", cmd_calibrate_, false);
 
         load_parameters();
-        ManualRegistry::add(debug_mode_ ? &kManualDebug : &kManual, this);
+        manual_.emplace(*this, debug_mode_ ? kManualDebug : kManual);
     }
 
     CarriageNewController(const CarriageNewController&) = delete;
@@ -66,30 +65,24 @@ public:
         bind_or(velocity_, 0.0, "/dart/carriage_motor/velocity");
         bind_or(cmd_velocity_, 0.0, "/dart/carriage_motor/cmd_velocity");
         bind_or(cmd_calibrate_, false, "/dart/carriage_motor/calibrate_request");
+        manual_->bind_or_disable();
     }
 
     // 手动档位命中时用摇杆值，否则转发上位机目标。
-    // manual_active_ 每 tick 复位，离档立刻回到上位机控制。
     void update() override {
         double velocity = cmd_velocity_.ready() ? *cmd_velocity_ : 0.0;
         bool calibrate = cmd_calibrate_.ready() && *cmd_calibrate_;
 
-        if (manual_active_) {
-            velocity = manual_velocity_;
+        if (manual_->is_manual()) {
+            velocity = manual_velocity_sensitivity_ * manual_->value();
             calibrate = false;
         }
-        manual_active_ = false;
 
         *control_velocity_ = velocity;
         *calibrate_ = calibrate;
     }
 
-    // ── ManualRegistry 的两个动作 ─────────────────────────────────────────────
-    static void on_manual(void* self, const ManualBinding& binding, const StickSnapshot& sticks) {
-        static_cast<CarriageNewController*>(self)->run_manual(binding, sticks);
-    }
-
-    static void on_auto(void* self) { (void)self; }
+private:
     template <typename T, typename V>
     void bind_or(InputInterface<T>& interface, V&& value, const char* name) {
         if (interface.ready())
@@ -105,26 +98,15 @@ public:
         manual_velocity_sensitivity_ = get_parameter("manual_velocity_sensitivity").as_double();
     }
 
-    // ── 手动：摇杆直驱 ────────────────────────────────────────────────────────
-    void run_manual(const ManualBinding& binding, const StickSnapshot& sticks) {
-        manual_active_ = true;
-        manual_velocity_ =
-            manual_velocity_sensitivity_ * ManualRegistry::axis_value(binding, sticks);
-    }
-
     // ── 说明书 ────────────────────────────────────────────────────────────────
     // 左拨杆 UP + 右拨杆 MIDDLE → 手动；输入取右摇杆 Y 轴。
     // 与 belt 同档，左摇杆归 belt、右摇杆归 carriage（可同时操作）。
-    static constexpr ManualOps kOps{&CarriageNewController::on_manual,
-                                    &CarriageNewController::on_auto};
-
     static constexpr ManualBinding kManual{
         .name = "carriage",
         .left = rmcs_msgs::Switch::UP,
         .right = rmcs_msgs::Switch::MIDDLE,
         .side = StickSide::kRight,
         .axis = StickAxis::kY,
-        .ops = &kOps,
     };
 
     // 调试档位：同一拨杆组合，保留独立名字便于日志区分
@@ -134,7 +116,6 @@ public:
         .right = rmcs_msgs::Switch::MIDDLE,
         .side = StickSide::kRight,
         .axis = StickAxis::kY,
-        .ops = &kOps,
     };
 
     // 反馈
@@ -151,13 +132,10 @@ public:
     OutputInterface<bool> calibrate_;
 
     // 手动
-    bool manual_active_{false};
-    double manual_velocity_{0.0};
     double manual_velocity_sensitivity_{};
-
-    // 调试模式（carriage 无独立力矩限幅，保留参数以免 yaml 报未声明）
     bool debug_mode_{false};
     double debug_torque_limit_unused_{};
+    std::optional<ManualInput> manual_;
 };
 
 } // namespace rmcs_core::controller::dart
@@ -165,5 +143,3 @@ public:
 #include <pluginlib/class_list_macros.hpp>
 PLUGINLIB_EXPORT_CLASS(
     rmcs_core::controller::dart::CarriageNewController, rmcs_executor::Component)
-
-

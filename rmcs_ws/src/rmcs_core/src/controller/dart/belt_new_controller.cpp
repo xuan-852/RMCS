@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
@@ -15,7 +17,7 @@ namespace rmcs_core::controller::dart {
 // ─────────────────────────────────────────────────────────────────────────────
 // BeltNewController
 //   Board Pro 新镖架同步带双电机执行器：
-//     1. 把手动摇杆映射为目标速度与力矩限幅（经 ManualDispatcher 分发）；
+//     1. 把手动摇杆映射为目标速度与力矩限幅（经 ManualDispatcher 广播并由 ManualInput 消费）；
 //     2. 支持 same / sync（交叉耦合 + 虚拟零点对齐）/ split 三种驱动模式；
 //     3. 基于速度与力矩进行物理堵转检测，输出 /dart/belt/stalled；
 //     4. 原样透传上位机下发的 NaN（「放手」语义，由弹簧回顶零点）。
@@ -54,7 +56,7 @@ public:
         register_output("/dart/belt/stalled", stalled_, false);
 
         load_parameters();
-        ManualRegistry::add(&kManual, this);
+        manual_.emplace(*this, kManual);
     }
 
     BeltNewController(const BeltNewController&) = delete;
@@ -78,48 +80,40 @@ public:
         bind_or(cmd_r_torque_limit_, 0.0, "/dart/belt/right_motor/cmd_torque_limit");
         bind_or(cmd_l_calibrate_, false, "/dart/belt/left_motor/calibrate_request");
         bind_or(cmd_r_calibrate_, false, "/dart/belt/right_motor/calibrate_request");
+        manual_->bind_or_disable();
     }
 
     // 手动档位命中时用摇杆值，否则转发上位机目标；离档立即恢复上位机控制。
     void update() override {
-        double l_velocity_ = *cmd_l_velocity_;
-        double r_velocity_ = *cmd_r_velocity_;
-        double l_torque_limit_ = *cmd_l_torque_limit_;
-        double r_torque_limit_ = *cmd_r_torque_limit_;
+        double l_velocity = *cmd_l_velocity_;
+        double r_velocity = *cmd_r_velocity_;
+        double l_torque_limit = *cmd_l_torque_limit_;
+        double r_torque_limit = *cmd_r_torque_limit_;
 
-        if (manual_active_) {
-            l_velocity_ = manual_l_velocity_;
-            r_velocity_ = manual_r_velocity_;
-            l_torque_limit_ = r_torque_limit_ = manual_torque_limit_cmd_;
+        if (manual_->is_manual()) {
+            apply_manual_override(l_velocity, r_velocity, l_torque_limit, r_torque_limit);
         } else {
             // 软件虚拟零点：上升沿记录当前多圈角度，不修改底层硬件编码器状态
-            update_zero_offset(*cmd_l_calibrate_, *left_angle_, left_calibrate_latched_, left_zero_offset_);
-            update_zero_offset(*cmd_r_calibrate_, *right_angle_, right_calibrate_latched_, right_zero_offset_);
+            update_zero_offset(
+                *cmd_l_calibrate_, *left_angle_, left_calibrate_latched_, left_zero_offset_);
+            update_zero_offset(
+                *cmd_r_calibrate_, *right_angle_, right_calibrate_latched_, right_zero_offset_);
         }
-        manual_active_ = false;
 
         if (sync_mode_ == SyncMode::kSync)
-            apply_sync(l_velocity_, r_velocity_);
+            apply_sync(l_velocity, r_velocity);
 
-        *left_control_velocity_ = l_velocity_;
-        *right_control_velocity_ = r_velocity_;
-        *left_control_torque_limit_ = l_torque_limit_;
-        *right_control_torque_limit_ = r_torque_limit_;
-        *stalled_ = update_stall_detection(l_torque_limit_, r_torque_limit_);
+        *left_control_velocity_ = l_velocity;
+        *right_control_velocity_ = r_velocity;
+        *left_control_torque_limit_ = l_torque_limit;
+        *right_control_torque_limit_ = r_torque_limit;
+        *stalled_ = update_stall_detection(l_torque_limit, r_torque_limit);
     }
-
-    // ── ManualRegistry 的两个动作 ─────────────────────────────────────────────
-    static void on_manual(void* self, const ManualBinding& binding, const StickSnapshot& sticks) {
-        static_cast<BeltNewController*>(self)->run_manual(binding, sticks);
-    }
-
-    static void on_auto(void* self) { (void)self; }
 
 private:
-    enum class SyncMode { kSame, kSync, kSplit };//yaml里面配置的三套手动控制枚举
+    enum class SyncMode { kSame, kSync, kSplit }; // yaml 里面配置的三套手动控制枚举
 
     template <typename T, typename V>
-
     void bind_or(InputInterface<T>& interface, V&& value, const char* name) {
         if (interface.ready())
             return;
@@ -176,24 +170,23 @@ private:
     }
 
     // ── 手动：摇杆直驱 ────────────────────────────────────────────────────────
-    void run_manual(const ManualBinding& binding, const StickSnapshot& sticks) {
-        manual_active_ = true;
-
+    void apply_manual_override(
+        double& l_vel, double& r_vel, double& l_torque_limit, double& r_torque_limit) const {
         if (sync_mode_ == SyncMode::kSplit) {
-            manual_l_velocity_ = manual_velocity_sensitivity_ * sticks.left.y();
-            manual_r_velocity_ = manual_velocity_sensitivity_ * sticks.left.x();
-            manual_torque_limit_cmd_ = debug_torque_limit_;
+            const auto& stick = manual_->stick();
+            l_vel = manual_velocity_sensitivity_ * stick.y();
+            r_vel = manual_velocity_sensitivity_ * stick.x();
+            l_torque_limit = r_torque_limit = debug_torque_limit_;
             return;
         }
 
-        manual_l_velocity_ =
-            manual_velocity_sensitivity_ * ManualRegistry::axis_value(binding, sticks);
-        manual_r_velocity_ = manual_l_velocity_;
-        manual_torque_limit_cmd_ = manual_torque_limit_;
+        l_vel = manual_velocity_sensitivity_ * manual_->value();
+        r_vel = l_vel;
+        l_torque_limit = r_torque_limit = manual_torque_limit_;
     }
 
     // ── 同步：交叉耦合，以虚拟零点对齐 ────────────────────────────────────────
-    void apply_sync(double& l_vel, double& r_vel) {//以归零的零点进行左右差位调速
+    void apply_sync(double& l_vel, double& r_vel) { // 以归零的零点进行左右差位调速
         if (sync_gain_ <= 0.0)
             return;
 
@@ -243,16 +236,12 @@ private:
 
     // ── 说明书 ────────────────────────────────────────────────────────────────
     // 左拨杆 UP + 右拨杆 MIDDLE → 手动；输入取左摇杆 Y 轴。
-    static constexpr ManualOps kOps{&BeltNewController::on_manual,
-                                    &BeltNewController::on_auto};
-
     static constexpr ManualBinding kManual{
         .name = "belt",
         .left = rmcs_msgs::Switch::UP,
         .right = rmcs_msgs::Switch::MIDDLE,
         .side = StickSide::kLeft,
         .axis = StickAxis::kY,
-        .ops = &kOps,
     };
 
     // 反馈
@@ -285,12 +274,9 @@ private:
     bool right_calibrate_latched_{false};
 
     // 手动
-    bool manual_active_{false};
-    double manual_l_velocity_{0.0};
-    double manual_r_velocity_{0.0};
-    double manual_torque_limit_cmd_{0.0};
     double manual_velocity_sensitivity_{};
     double manual_torque_limit_{};
+    std::optional<ManualInput> manual_;
 
     // 驱动方式与同步
     SyncMode sync_mode_{SyncMode::kSame};
@@ -314,5 +300,3 @@ private:
 #include <pluginlib/class_list_macros.hpp>
 PLUGINLIB_EXPORT_CLASS(
     rmcs_core::controller::dart::BeltNewController, rmcs_executor::Component)
-
-

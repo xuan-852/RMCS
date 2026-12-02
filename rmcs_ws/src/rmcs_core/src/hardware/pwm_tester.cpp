@@ -54,7 +54,7 @@ public:
         , callback_(*this) {
         register_input("/predefined/update_rate", update_rate_, false);
 
-        for (std::uint8_t ch = 0; ch < kChannelCount; ++ch) {
+        for (std::uint8_t ch = 0; ch < kInputChannelCount; ++ch) {
             raw_inputs_[ch].store(-1, std::memory_order_relaxed);
             last_inputs_[ch] = -1;
             register_output("/pwm_tester/gpio_" + std::to_string(ch), gpio_outputs_[ch], 0.0);
@@ -71,7 +71,17 @@ public:
     void before_updating() override {
         board_serial_ =
             has_parameter("board_serial") ? get_parameter("board_serial").as_string() : std::string{};
-        mode_ = has_parameter("mode") ? get_parameter("mode").as_string() : std::string{"hw_servo"};
+        if (!has_parameter("mode")) {
+            mode_ = "hw_servo";
+        } else {
+            const auto& mode_param = get_parameter("mode");
+            // YAML 1.1 会把未加引号的 off/on 当成 bool(false/true) 解析
+            if (mode_param.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
+                mode_ = mode_param.as_bool() ? "on" : "off";
+            } else {
+                mode_ = mode_param.as_string();
+            }
+        }
         level_high_ = (mode_ != "hold_low");
         high_us_ = read_double("high_us", 1500.0);
         low_us_ = read_double("low_us", 18500.0);
@@ -133,9 +143,11 @@ public:
     }
 
 private:
-    // Board Pro 可安全测试的通道范围：0~3 (PWM) + 4~10 (SPI/I2C 座子空闲 IO)
-    // 11~16 为 UART0/1/2 引脚，本组件严格不碰。
-    static constexpr std::uint8_t kChannelCount = 11;
+    // Board Pro 端口范围：
+    //   - 输出安全范围：0~3 (PWM) + 4~10 (SPI/I2C 座子空闲 IO)，禁止向 UART (11~16) 输出；
+    //   - 数字输入监控范围：0~16（允许只读探测 UART0/1/2 引脚 11~16，排查微动接入了哪个 UART 口）。
+    static constexpr std::uint8_t kOutputChannelCount = 11;
+    static constexpr std::uint8_t kInputChannelCount = 17;
     static constexpr std::uint8_t kMaxPwmChannel = 3;
     static constexpr std::uint8_t kMinSocketChannel = 4;
     static constexpr std::uint8_t kMaxSocketChannel = 10;
@@ -146,7 +158,7 @@ private:
 
         void gpio_digital_read_result_callback(
             const Spec::Gpio& gpio, const View::GpioDigital& data) override {
-            if (gpio.channel_index >= kChannelCount)
+            if (gpio.channel_index >= kInputChannelCount)
                 return;
             owner_.raw_inputs_[gpio.channel_index].store(
                 data.high ? 1 : 0, std::memory_order_relaxed);
@@ -168,7 +180,7 @@ private:
         if (!has_parameter(n))
             return 2;  // 默认 kPwm2（与老镖架舵机同索引）
         const auto raw = static_cast<int>(get_parameter(n).as_int());
-        if (raw < 0 || raw >= static_cast<int>(kChannelCount)) {
+        if (raw < 0 || raw >= static_cast<int>(kOutputChannelCount)) {
             RCLCPP_ERROR(
                 logger_, "[PwmTester] channel=%d 超出安全范围 [0..10]（禁止触碰 UART 11..16），回退到 2",
                 raw);
@@ -187,10 +199,10 @@ private:
         }
 
         for (const auto raw : configured) {
-            if (raw < 0 || raw >= static_cast<std::int64_t>(kChannelCount)) {
+            if (raw < 0 || raw >= static_cast<std::int64_t>(kInputChannelCount)) {
                 RCLCPP_WARN(
                     logger_,
-                    "[PwmTester] 跳过非法或 UART 输入通道 %ld（仅允许 [0..10]）",
+                    "[PwmTester] 跳过非法输入通道 %ld（仅允许 [0..16]）",
                     static_cast<long>(raw));
                 continue;
             }
@@ -345,6 +357,12 @@ private:
         case 8: return "SpiI2cSocket4";
         case 9: return "SpiI2cSocket5";
         case 10: return "SpiI2cSocket6";
+        case 11: return "Uart0Rx";
+        case 12: return "Uart0Tx";
+        case 13: return "Uart1Rx";
+        case 14: return "Uart1Tx";
+        case 15: return "Uart2Rx";
+        case 16: return "Uart2Tx";
         default: return "?";
         }
     }
@@ -605,9 +623,9 @@ private:
     rclcpp::Logger logger_;
     std::string board_serial_;
 
-    std::array<std::atomic<std::int8_t>, kChannelCount> raw_inputs_{};
-    std::array<std::int8_t, kChannelCount> last_inputs_{};
-    std::array<OutputInterface<double>, kChannelCount> gpio_outputs_{};
+    std::array<std::atomic<std::int8_t>, kInputChannelCount> raw_inputs_{};
+    std::array<std::int8_t, kInputChannelCount> last_inputs_{};
+    std::array<OutputInterface<double>, kInputChannelCount> gpio_outputs_{};
     std::vector<std::uint8_t> input_channels_;
     std::string input_pull_{"down"};
     std::uint16_t input_period_ms_{20};

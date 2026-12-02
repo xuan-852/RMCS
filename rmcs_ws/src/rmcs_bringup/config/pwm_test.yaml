@@ -36,7 +36,7 @@ pwm_tester:
     #   digital_pulse  : 软件翻转方波
     #   analog         : 直接按 high_us/(high_us+low_us) 写占空比（0~3）
     #   off            : 不输出，仅监听输入 IO
-    mode: hw_servo
+    mode: "off"
 
     # 输出目标通道（仅允许 0~10；hw_servo / hw_servo_sweep / analog 仅允许 0~3）：
     #   0=Pwm0  1=Pwm1  2=Pwm2  3=Pwm3
@@ -50,10 +50,11 @@ pwm_tester:
     sweep_step_us: 250.0
     sweep_hold_s: 3.0
 
-    # ── 空闲数字 IO 实时监测（默认全开 4~10，微动开关插上按下即在终端报跳变）──
-    # 如需测 Pwm 口做输入，也可加进这里；若某号与上面的输出 channel 相同会自动跳过
+    # ── 空闲数字 IO 与 UART 引脚实时监测（按下微动即在终端报跳变）──
+    #   4~10  = SpiI2cSocket0~6
+    #   11~16 = Uart0Rx, Uart0Tx, Uart1Rx, Uart1Tx, Uart2Rx, Uart2Tx
     # input_pull: down(下拉 0V，默认) | up(上拉 3.3V) | none(浮空)
-    input_channels: [ 5 ]
+    input_channels: [ 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16 ]
     input_pull: up
     input_period_ms: 20
 

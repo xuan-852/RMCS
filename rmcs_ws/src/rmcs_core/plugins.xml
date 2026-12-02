@@ -51,6 +51,9 @@
   <class type="rmcs_core::controller::dart::FourZChassisController" base_class_type="rmcs_executor::Component" />
   <class type="rmcs_core::controller::dart::YawController" base_class_type="rmcs_executor::Component" />
   <class type="rmcs_core::controller::dart::CarriageNewController" base_class_type="rmcs_executor::Component" />
+  <class type="rmcs_core::controller::dart::YawNewController" base_class_type="rmcs_executor::Component" />
+  <class type="rmcs_core::controller::dart::ChassisNewController" base_class_type="rmcs_executor::Component" />
+  <class type="rmcs_core::controller::dart::FillingNewController" base_class_type="rmcs_executor::Component" />
   <class type="rmcs_core::controller::dart::BeltNewController" base_class_type="rmcs_executor::Component" />
   <class type="rmcs_core::controller::dart::TriggerNewController" base_class_type="rmcs_executor::Component" />
   <class type="rmcs_core::controller::dart::ManualDispatcher" base_class_type="rmcs_executor::Component" />
