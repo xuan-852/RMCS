@@ -4,8 +4,11 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <numbers>
 #include <string>
 #include <vector>
+
+#include "hardware/device/bmi088.hpp"
 
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
@@ -51,6 +54,7 @@ public:
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true))
         , logger_(get_logger())
+        , imu_(1000.0, 0.2, 0.0)
         , callback_(*this) {
         register_input("/predefined/update_rate", update_rate_, false);
 
@@ -59,6 +63,17 @@ public:
             last_inputs_[ch] = -1;
             register_output("/pwm_tester/gpio_" + std::to_string(ch), gpio_outputs_[ch], 0.0);
         }
+
+        register_output("/pwm_tester/imu/pitch", imu_pitch_, 0.0);
+        register_output("/pwm_tester/imu/roll", imu_roll_, 0.0);
+        register_output("/pwm_tester/imu/pitch_rate", imu_pitch_rate_, 0.0);
+        register_output("/pwm_tester/imu/roll_rate", imu_roll_rate_, 0.0);
+        register_output("/pwm_tester/imu/ax", imu_ax_, 0.0);
+        register_output("/pwm_tester/imu/ay", imu_ay_, 0.0);
+        register_output("/pwm_tester/imu/az", imu_az_, 0.0);
+        register_output("/pwm_tester/imu/gx", imu_gx_, 0.0);
+        register_output("/pwm_tester/imu/gy", imu_gy_, 0.0);
+        register_output("/pwm_tester/imu/gz", imu_gz_, 0.0);
     }
 
     PwmTester(const PwmTester&) = delete;
@@ -103,9 +118,17 @@ public:
         }
         input_period_ms_ = static_cast<std::uint16_t>(
             std::clamp<int>(static_cast<int>(read_double("input_period_ms", 20.0)), 1, 65535));
+        imu_enabled_ = has_parameter("imu_enabled") && get_parameter("imu_enabled").as_bool();
+        imu_log_period_ms_ = static_cast<std::uint32_t>(
+            std::clamp<int>(static_cast<int>(read_double("imu_log_period_ms", 500.0)), 50, 60000));
 
         validate_mode();
         read_input_channels();
+        if (imu_enabled_) {
+            RCLCPP_WARN(
+                logger_, "[PwmTester] 已开启板载 BMI088 IMU 接收测试 (log_period=%ums)",
+                static_cast<unsigned>(imu_log_period_ms_));
+        }
 
         // 运行时调参：支持不重启直接修改 pulse_us
         parameter_subscriber_ = std::make_unique<rclcpp::ParameterEventHandler>(this);
@@ -123,6 +146,8 @@ public:
     void update() override {
         ensure_rate_initialized();
         poll_input_changes();
+        if (imu_enabled_)
+            poll_imu_status();
 
         if (mode_ == "hw_servo")
             hw_servo_pulse();
@@ -162,6 +187,16 @@ private:
                 return;
             owner_.raw_inputs_[gpio.channel_index].store(
                 data.high ? 1 : 0, std::memory_order_relaxed);
+        }
+
+        void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
+            owner_.imu_.store_accelerometer_status(data.x, data.y, data.z);
+            owner_.imu_acc_count_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        void gyroscope_receive_callback(const View::ImuGyroscope& data) override {
+            owner_.imu_.store_gyroscope_status(data.x, data.y, data.z);
+            owner_.imu_gyro_count_.fetch_add(1, std::memory_order_relaxed);
         }
 
         PwmTester& owner_;
@@ -342,6 +377,62 @@ private:
                 last_inputs_[ch] = val;
             }
         }
+    }
+
+    void poll_imu_status() {
+        imu_.update_status();
+
+        const double q0 = imu_.q0();
+        const double q1 = imu_.q1();
+        const double q2 = imu_.q2();
+        const double q3 = imu_.q3();
+
+        const double sin_pitch = std::clamp(2.0 * (q0 * q2 - q3 * q1), -1.0, 1.0);
+        const double pitch = std::asin(sin_pitch);
+        const double roll =
+            std::atan2(2.0 * (q0 * q1 + q2 * q3), 1.0 - 2.0 * (q1 * q1 + q2 * q2));
+
+        *imu_pitch_ = pitch;
+        *imu_roll_ = roll;
+        *imu_pitch_rate_ = imu_.gy();
+        *imu_roll_rate_ = imu_.gx();
+        *imu_ax_ = imu_.ax();
+        *imu_ay_ = imu_.ay();
+        *imu_az_ = imu_.az();
+        *imu_gx_ = imu_.gx();
+        *imu_gy_ = imu_.gy();
+        *imu_gz_ = imu_.gz();
+
+        const double rate_hz = ticks_per_us_ * 1e6;
+        const auto period_ticks = std::max<std::uint32_t>(
+            1, static_cast<std::uint32_t>(std::lround(rate_hz * (imu_log_period_ms_ / 1000.0))));
+
+        if (++imu_log_tick_ < period_ticks)
+            return;
+        imu_log_tick_ = 0;
+
+        const auto acc_cnt = imu_acc_count_.load(std::memory_order_relaxed);
+        const auto gyro_cnt = imu_gyro_count_.load(std::memory_order_relaxed);
+        const auto d_acc = acc_cnt - last_imu_acc_count_;
+        const auto d_gyro = gyro_cnt - last_imu_gyro_count_;
+        last_imu_acc_count_ = acc_cnt;
+        last_imu_gyro_count_ = gyro_cnt;
+
+        if (acc_cnt == 0 && gyro_cnt == 0) {
+            RCLCPP_WARN(
+                logger_,
+                "[PwmTester][IMU] 尚未收到 BoardPro 加速度计/陀螺仪回调 (acc_cnt=0, gyro_cnt=0)");
+            return;
+        }
+
+        constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+        RCLCPP_INFO(
+            logger_,
+            "[PwmTester][IMU] rx(+%lu/+%lu) | acc=(%+.3f,%+.3f,%+.3f)g | "
+            "gyro=(%+.3f,%+.3f,%+.3f)rad/s | pitch=%+.2fdeg(%+.3frad) roll=%+.2fdeg(%+.3frad)",
+            static_cast<unsigned long>(d_acc), static_cast<unsigned long>(d_gyro),
+            imu_.ax(), imu_.ay(), imu_.az(), imu_.gx(), imu_.gy(), imu_.gz(),
+            pitch * kRadToDeg, pitch, roll * kRadToDeg, roll);
     }
 
     static const char* channel_name(std::uint8_t ch) {
@@ -622,6 +713,26 @@ private:
 
     rclcpp::Logger logger_;
     std::string board_serial_;
+
+    device::Bmi088 imu_;
+    bool imu_enabled_{false};
+    std::uint32_t imu_log_period_ms_{500};
+    std::uint32_t imu_log_tick_{0};
+    std::atomic<std::uint64_t> imu_acc_count_{0};
+    std::atomic<std::uint64_t> imu_gyro_count_{0};
+    std::uint64_t last_imu_acc_count_{0};
+    std::uint64_t last_imu_gyro_count_{0};
+
+    OutputInterface<double> imu_pitch_;
+    OutputInterface<double> imu_roll_;
+    OutputInterface<double> imu_pitch_rate_;
+    OutputInterface<double> imu_roll_rate_;
+    OutputInterface<double> imu_ax_;
+    OutputInterface<double> imu_ay_;
+    OutputInterface<double> imu_az_;
+    OutputInterface<double> imu_gx_;
+    OutputInterface<double> imu_gy_;
+    OutputInterface<double> imu_gz_;
 
     std::array<std::atomic<std::int8_t>, kInputChannelCount> raw_inputs_{};
     std::array<std::int8_t, kInputChannelCount> last_inputs_{};

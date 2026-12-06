@@ -61,3 +61,7 @@ pwm_tester:
     # 备用（digital_pulse / analog 用）
     high_us: 1000.0
     low_us: 3000.0
+
+    # ── 板载 BMI088 IMU 接收测试 ──
+    imu_enabled: true
+    imu_log_period_ms: 500

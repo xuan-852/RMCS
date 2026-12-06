@@ -28,6 +28,8 @@ rmcs_executor:
 
 dart_manager:
   ros__parameters:
+    # 未装装填机构时设为 false，跳过初始化与发射准备中的装填动作避免超时卡死；装好后改回 true
+    filling_enabled: false
     launch_carriage_position_1: -4050000.0 #1 #410 #685
     launch_carriage_position_2: -4000000.0 #2 #400 #715
     launch_carriage_position_3: -4150000.0 #4 #395 #680
