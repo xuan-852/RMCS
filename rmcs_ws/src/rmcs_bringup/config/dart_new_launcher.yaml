@@ -56,6 +56,14 @@ carriage_new_controller:
     # ── 手动 ──
     manual_velocity_sensitivity: 15.0  # 摇杆推到底 → rad/s（输出轴）
 
+    # ── 编码器位置外环 PID（由 CarriageNewController 调用队内 PidCalculator）──
+    carriage_position_kp: 0.005
+    carriage_position_ki: 0.00025
+    carriage_position_kd: 0.0
+    carriage_position_integral_min: -0.5
+    carriage_position_integral_max: 0.5
+    carriage_position_max_velocity: 20.0   # 位置环输出速度上限（rad/s）
+
 
 carriage_motor_velocity_pid:
   ros__parameters:
@@ -286,6 +294,7 @@ value_broadcaster:
       - /dart/carriage_motor/velocity
       - /dart/carriage_motor/control_velocity
       - /dart/carriage_motor/angle
+      - /dart/carriage_motor/encoder_angle
       - /dart/carriage_motor/torque
       # Yaw 轴（CAN2 ID1）
       - /dart/yaw_motor/angle
@@ -345,12 +354,20 @@ belt_action:
 
 carriage_action:
   ros__parameters:
-    carriage_home_velocity: 2.0      # 归零向上撞开关（低速提高重复精度）
-    carriage_back_off_velocity: -1.5 # 开关触发后反向退离
-    carriage_back_off_distance: 0.1  # 退离距离（退离后即零位）
-    carriage_goto_velocity: 20.0     # 定位速度上限
-    carriage_goto_gain: 10.0         # P 增益
-    carriage_goto_tolerance: 0.02    # 到位置容差
+    # 归零算法显式切换入口：
+    #   "single"       = 单次微动开关触碰后退离
+    #   "multi_sample" = 多段触碰微动开关（带离群值丢弃重试）取均值后退离
+    carriage_home_mode: "multi_sample"
+    carriage_home_velocity: 2.0               # 第1次寻微动开关速度（low speed 提高重复精度）
+    carriage_home_sample_velocity: 1.0        # multi_sample 第2~N次低速复触速度（0则沿用 home_velocity）
+    carriage_back_off_velocity: -1.5          # 开关触发后反向退离速度
+    carriage_back_off_distance: 3000          # 最终退离编码器脉冲数（counts，退离后即保护开关离开触发区）
+    carriage_home_sample_count: 3             # multi_sample 采样次数（默认3段取平均）
+    carriage_home_sample_back_off_distance: 1500  # 样本间短退离脉冲数（且强制等待开关释放后再复触）
+    carriage_home_sample_tolerance: 1000      # 相对第1次采样的最大允许偏差（counts，超限弃用重试）
+    carriage_home_max_retries: 5              # 异常丢弃最大重试次数
+    carriage_position_tolerance: 100          # 到位容差（counts）
+    carriage_position_settle_ticks: 500
 
 chassis_action:
   ros__parameters:
@@ -388,12 +405,12 @@ chassis_action:
 dart_agent:
   ros__parameters:
     dart_count: 4                    # 上场实际装几发（1~8）
-    dart_0_carriage_staypoint: 0.0   # 每发的弹舱停位（绝对角度）
-    dart_1_carriage_staypoint: 0.0
-    dart_2_carriage_staypoint: 0.0
-    dart_3_carriage_staypoint: 0.0
-    dart_4_carriage_staypoint: 0.0
-    dart_5_carriage_staypoint: 0.0
-    dart_6_carriage_staypoint: 0.0
-    dart_7_carriage_staypoint: 0.0
+    dart_0_carriage_staypoint: 0     # 每发的弹舱停位（相对软件零点编码器脉冲数 counts）
+    dart_1_carriage_staypoint: 0
+    dart_2_carriage_staypoint: 0
+    dart_3_carriage_staypoint: 0
+    dart_4_carriage_staypoint: 0
+    dart_5_carriage_staypoint: 0
+    dart_6_carriage_staypoint: 0
+    dart_7_carriage_staypoint: 0
     belt_trigger_distance: 50.5      # 顶部 → 扳机位相对位移（全行程约 51.48，先留余量测试）

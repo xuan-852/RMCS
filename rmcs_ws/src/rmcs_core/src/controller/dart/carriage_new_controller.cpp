@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -7,27 +11,22 @@
 #include <rmcs_msgs/switch.hpp>
 
 #include "controller/dart/manual_dispatch.hpp"
+#include "controller/pid/pid_calculator.hpp"
 
 namespace rmcs_core::controller::dart {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CarriageNewController
-//   Board Pro 新镖架弹舱电机的执行器。只做一件事：
-//
-//   把「目标速度」转发给弹舱电机，把「标零请求」转发给硬件层。
-//   手动遥控器档位由 kManual 说明书声明，经 ManualDispatcher 广播并由 ManualInput 消费。
-//
-//   不判断到位、不跑归零状态机、不含超时。
-//   归零流程（撞开关 → 退离 → 下行到工作位）由上位机任务层按 tick 推进：
-//   上位机读 /dart/carriage/limit_switch 与 /angle 自行判断，再写目标。
-//
-//   输出永远是有限速度，绝不用 NaN。
+//   Board Pro 新镖架弹舱控制器（对接上层目标 + 位置外环 PID）：
+//     - 手动档（左 UP + 右 MID，右摇杆 Y 轴）：映射摇杆速度，复位位置外环；
+//     - 自动定速（cmd_velocity 为有限值）：透传上位机目标速度（HOME / HOLD），复位位置外环；
+//     - 自动定位（cmd_velocity 为 NaN）：基于 encoder_angle 与 cmd_target_encoder 跑位置外环 PID；
+//     - 输出永远是有限速度（由速度内环保持当前位置），绝不用 NaN。
 //
 //   ⚠️ 这条规则只对弹舱自己成立：弹舱是旋转货仓，无重力无弹簧，
 //      位置必须由电机保持。同步带不是这样 —— 它是被弹簧顶住的竖直滑台，
 //      NaN（零电流）会让滑块回到顶部零点，是它的故障安全态，
 //      所以 BeltNewController 会原样透传上位机写的 NaN。
-//      （旧注释把这里写成「竖直滑台 NaN = 重力自由下滑」，与机械事实不符。）
 // ─────────────────────────────────────────────────────────────────────────────
 class CarriageNewController
     : public rmcs_executor::Component
@@ -37,16 +36,11 @@ public:
         : Node(
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)) {
-        register_input("/dart/micro_switch", micro_switch_, false);
-        register_input("/dart/carriage_motor/angle", angle_, false);
-        register_input("/dart/carriage_motor/velocity", velocity_, false);
+        register_input("/dart/carriage_motor/encoder_angle", encoder_angle_, false);
+        register_input("/dart/carriage_motor/cmd_velocity", cmd_velocity_, false);
+        register_input("/dart/carriage_motor/cmd_target_encoder", cmd_target_encoder_, false);
 
         register_output("/dart/carriage_motor/control_velocity", control_velocity_, 0.0);
-        register_output("/dart/carriage_motor/calibrate_zero", calibrate_, false);
-
-        // 上位机目标输入
-        register_input("/dart/carriage_motor/cmd_velocity", cmd_velocity_, false);
-        register_input("/dart/carriage_motor/calibrate_request", cmd_calibrate_, false);
 
         load_parameters();
         manual_.emplace(*this, debug_mode_ ? kManualDebug : kManual);
@@ -60,26 +54,30 @@ public:
     ~CarriageNewController() override = default;
 
     void before_updating() override {
-        bind_or(micro_switch_, false, "/dart/micro_switch");
-        bind_or(angle_, 0.0, "/dart/carriage_motor/angle");
-        bind_or(velocity_, 0.0, "/dart/carriage_motor/velocity");
+        bind_or(encoder_angle_, int64_t{0}, "/dart/carriage_motor/encoder_angle");
         bind_or(cmd_velocity_, 0.0, "/dart/carriage_motor/cmd_velocity");
-        bind_or(cmd_calibrate_, false, "/dart/carriage_motor/calibrate_request");
+        bind_or(cmd_target_encoder_, int64_t{0}, "/dart/carriage_motor/cmd_target_encoder");
         manual_->bind_or_disable();
     }
 
-    // 手动档位命中时用摇杆值，否则转发上位机目标。
     void update() override {
-        double velocity = cmd_velocity_.ready() ? *cmd_velocity_ : 0.0;
-        bool calibrate = cmd_calibrate_.ready() && *cmd_calibrate_;
-
         if (manual_->is_manual()) {
-            velocity = manual_velocity_sensitivity_ * manual_->value();
-            calibrate = false;
+            position_pid_.reset();
+            *control_velocity_ = manual_velocity_sensitivity_ * manual_->value();
+            return;
         }
 
-        *control_velocity_ = velocity;
-        *calibrate_ = calibrate;
+        const double direct_vel = *cmd_velocity_;
+        if (std::isfinite(direct_vel)) {
+            position_pid_.reset();
+            *control_velocity_ = direct_vel;
+            return;
+        }
+
+        // carriage_motor_ 配置为 set_reversed()，正速度使 encoder_angle_ 减小，故 error = 当前 - 目标
+        const int64_t error = *encoder_angle_ - *cmd_target_encoder_;
+        const double pid_vel = position_pid_.update(static_cast<double>(error));
+        *control_velocity_ = std::isfinite(pid_vel) ? pid_vel : 0.0;
     }
 
 private:
@@ -94,8 +92,20 @@ private:
     void load_parameters() {
         debug_mode_ = get_parameter("debug_mode").as_bool();
         debug_torque_limit_unused_ = get_parameter("debug_torque_limit").as_double();
-
         manual_velocity_sensitivity_ = get_parameter("manual_velocity_sensitivity").as_double();
+
+        position_pid_ =
+            pid::make_pid_calculator(*this, "carriage_position_", 0.005, 0.00025, 0.0);
+        if (!has_parameter("carriage_position_integral_min")
+            && std::isfinite(position_pid_.integral_max)) {
+            position_pid_.integral_min = -std::abs(position_pid_.integral_max);
+        }
+
+        double max_vel = 20.0;
+        get_parameter_or("carriage_position_max_velocity", max_vel, 20.0);
+        max_vel = std::abs(max_vel);
+        position_pid_.output_min = -max_vel;
+        position_pid_.output_max = max_vel;
     }
 
     // ── 说明书 ────────────────────────────────────────────────────────────────
@@ -118,18 +128,13 @@ private:
         .axis = StickAxis::kY,
     };
 
-    // 反馈
-    InputInterface<bool> micro_switch_;
-    InputInterface<double> angle_;
-    InputInterface<double> velocity_;
-
-    // 上位机目标输入
+    // 反馈、上位机目标输入与电机速度指令
+    InputInterface<int64_t> encoder_angle_;
     InputInterface<double> cmd_velocity_;
-    InputInterface<bool> cmd_calibrate_;
-
-    // 电机指令
+    InputInterface<int64_t> cmd_target_encoder_;
     OutputInterface<double> control_velocity_;
-    OutputInterface<bool> calibrate_;
+
+    pid::PidCalculator position_pid_{0.005, 0.00025, 0.0};
 
     // 手动
     double manual_velocity_sensitivity_{};
