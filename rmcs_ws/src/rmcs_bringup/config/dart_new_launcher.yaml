@@ -37,7 +37,7 @@ hardware:
     #   CAN1: ID1=chassis_back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=chassis_back_right
     #   CAN2: ID1=yaw, ID2=carriage, ID3=chassis_front_left, ID4=chassis_front_right
     #   PWM3: trigger_servo 50Hz (0.0=1900us 发射 ~ 1.0=2050us 锁住)
-    #   GPIO: Uart0Tx(ch12)=弹舱微动, SpiI2cSocket1/3/2/4(ch5/7/6/8)=4z底盘左前/右前/左后/右后微动（均上拉、低电平有效）
+    #   GPIO: SpiI2cSocket1(ch5)=弹舱微动（借用原左前口）, Uart0Tx(ch12)/Socket3(ch7)/2(ch6)/4(ch8)=4z底盘左前/右前/左后/右后微动（均上拉、低电平有效）
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CarriageNewController
@@ -54,10 +54,11 @@ carriage_new_controller:
     debug_torque_limit: 0.0        # 保留参数位（carriage 无独立力矩限幅）
 
     # ── 手动 ──
-    manual_velocity_sensitivity: 15.0  # 摇杆推到底 → rad/s（输出轴）
+    manual_velocity_sensitivity: 15.0  # 摇杆推到底基准速度 → rad/s（向下保留 15.0）
+    manual_up_max_velocity: 5.0        # 向上手控速度上限保护（rad/s，防止手滑撞坏微动）
 
     # ── 编码器位置外环 PID（由 CarriageNewController 调用队内 PidCalculator）──
-    carriage_position_kp: 0.005
+    carriage_position_kp: 0.05
     carriage_position_ki: 0.00025
     carriage_position_kd: 0.0
     carriage_position_integral_min: -0.5
@@ -357,11 +358,11 @@ carriage_action:
     # 归零算法显式切换入口：
     #   "single"       = 单次微动开关触碰后退离
     #   "multi_sample" = 多段触碰微动开关（带离群值丢弃重试）取均值后退离
-    carriage_home_mode: "multi_sample"
+    carriage_home_mode: "single"                # single | multi_sample
     carriage_home_velocity: 2.0               # 第1次寻微动开关速度（low speed 提高重复精度）
     carriage_home_sample_velocity: 1.0        # multi_sample 第2~N次低速复触速度（0则沿用 home_velocity）
     carriage_back_off_velocity: -1.5          # 开关触发后反向退离速度
-    carriage_back_off_distance: 3000          # 最终退离编码器脉冲数（counts，退离后即保护开关离开触发区）
+    carriage_back_off_distance: 0             # 0=直接停在触发位置不回退；>0=最终退离脉冲数（counts）
     carriage_home_sample_count: 3             # multi_sample 采样次数（默认3段取平均）
     carriage_home_sample_back_off_distance: 1500  # 样本间短退离脉冲数（且强制等待开关释放后再复触）
     carriage_home_sample_tolerance: 1000      # 相对第1次采样的最大允许偏差（counts，超限弃用重试）

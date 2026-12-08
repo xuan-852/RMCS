@@ -37,6 +37,7 @@ public:
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)) {
         register_input("/dart/carriage_motor/encoder_angle", encoder_angle_, false);
+        register_input("/dart/micro_switch", micro_switch_, false);
         register_input("/dart/carriage_motor/cmd_velocity", cmd_velocity_, false);
         register_input("/dart/carriage_motor/cmd_target_encoder", cmd_target_encoder_, false);
 
@@ -55,6 +56,7 @@ public:
 
     void before_updating() override {
         bind_or(encoder_angle_, int64_t{0}, "/dart/carriage_motor/encoder_angle");
+        bind_or(micro_switch_, false, "/dart/micro_switch");
         bind_or(cmd_velocity_, 0.0, "/dart/carriage_motor/cmd_velocity");
         bind_or(cmd_target_encoder_, int64_t{0}, "/dart/carriage_motor/cmd_target_encoder");
         manual_->bind_or_disable();
@@ -63,7 +65,15 @@ public:
     void update() override {
         if (manual_->is_manual()) {
             position_pid_.reset();
-            *control_velocity_ = manual_velocity_sensitivity_ * manual_->value();
+            const double val = manual_->value();
+            const double up_scale =
+                manual_velocity_sensitivity_ > 0.0
+                    ? std::min(manual_velocity_sensitivity_, manual_up_max_velocity_)
+                    : manual_velocity_sensitivity_;
+            const double raw_vel = (val > 0.0 ? up_scale : manual_velocity_sensitivity_) * val;
+            const double limited_vel = std::min(raw_vel, manual_up_max_velocity_);
+            // 微动开关已触发时禁止手动继续向上，只允许静止或向下退离
+            *control_velocity_ = (*micro_switch_ && limited_vel > 0.0) ? 0.0 : limited_vel;
             return;
         }
 
@@ -93,6 +103,8 @@ private:
         debug_mode_ = get_parameter("debug_mode").as_bool();
         debug_torque_limit_unused_ = get_parameter("debug_torque_limit").as_double();
         manual_velocity_sensitivity_ = get_parameter("manual_velocity_sensitivity").as_double();
+        get_parameter_or("manual_up_max_velocity", manual_up_max_velocity_, 5.0);
+        manual_up_max_velocity_ = std::abs(manual_up_max_velocity_);
 
         position_pid_ =
             pid::make_pid_calculator(*this, "carriage_position_", 0.005, 0.00025, 0.0);
@@ -130,6 +142,7 @@ private:
 
     // 反馈、上位机目标输入与电机速度指令
     InputInterface<int64_t> encoder_angle_;
+    InputInterface<bool> micro_switch_;
     InputInterface<double> cmd_velocity_;
     InputInterface<int64_t> cmd_target_encoder_;
     OutputInterface<double> control_velocity_;
@@ -138,6 +151,7 @@ private:
 
     // 手动
     double manual_velocity_sensitivity_{};
+    double manual_up_max_velocity_{5.0};
     bool debug_mode_{false};
     double debug_torque_limit_unused_{};
     std::optional<ManualInput> manual_;

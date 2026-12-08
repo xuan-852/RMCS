@@ -29,8 +29,8 @@ namespace rmcs_core::hardware {
 //     - CAN1 (0x200): ID1=back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=back_right
 //     - CAN2 (0x200): ID1=yaw,       ID2=carriage,  ID3=front_left,           ID4=front_right
 //     - PWM3        : trigger_servo (50Hz, 1.90~2.07ms)
-//     - Uart0Tx(12) : carriage 微动开关（上拉，按下低电平有效）
-//     - SpiI2cSocket1(5)/3(7)/2(6)/4(8): 4z 左前/右前/左后/右后底部微动（上拉，按下低电平有效）
+//     - SpiI2cSocket1(5)              : carriage 微动开关（原 4z 左前借用；上拉，按下低电平有效）
+//     - Uart0Tx(12)/Socket3(7)/2(6)/4(8): 4z 左前/右前/左后/右后底部微动（上拉，按下低电平有效）
 //     - 板载 Bmi088 : 输出 /dart/chassis/imu/{pitch,roll,pitch_rate,roll_rate}
 // ─────────────────────────────────────────────────────────────────────────────
 class DartNewLauncher
@@ -173,8 +173,8 @@ private:
             board_ = std::make_unique<librmcs::board::RmcsBoardPro>(*this, board_serial);
 
             // 微动开关全部上拉、按下低电平有效（已通过 pwm_test 实测确认）：
-            //   carriage: Uart0Tx(ch12)
-            //   4z fl/fr/bl/br: SpiI2cSocket1(ch5)/3(ch7)/2(ch6)/4(ch8)
+            //   carriage: SpiI2cSocket1(ch5，借用原 4z 左前接口)
+            //   4z fl/fr/bl/br: Uart0Tx(ch12)/SpiI2cSocket3(ch7)/2(ch6)/4(ch8)
             // 扳机舵机：PWM3 (50Hz, 1.90~2.07ms)，上电默认锁住
             {
                 auto init_tx = board_->start_transmit();
@@ -183,7 +183,7 @@ private:
                     .period_ms = kReadPeriodMs,
                     .pull = librmcs::data::GpioPull::kUp,
                 };
-                init_tx.gpio_digital_read(Spec::kGpios.kUart0Tx, read_cfg);
+                init_tx.gpio_digital_read(Spec::kGpios.kSpiI2cSocket1, read_cfg);
                 for (const auto* gpio : kChassisLimitGpios) {
                     init_tx.gpio_digital_read(*gpio, read_cfg);
                 }
@@ -199,7 +199,7 @@ private:
                 logger_,
                 "[DartNewLauncher] ready (CAN1: ID1=BL, ID2=belt_L, ID3=belt_R, ID4=BR; "
                 "CAN2: ID1=yaw, ID2=carriage, ID3=FL, ID4=FR; "
-                "switches: carriage=Uart0Tx(12), 4z=ch5/ch7/ch6/ch8; PWM3=trigger)");
+                "switches: carriage=SpiI2cSocket1(5), 4z=ch12/ch7/ch6/ch8; PWM3=trigger)");
         }
 
         void update() {
@@ -246,7 +246,7 @@ private:
 
         void gpio_digital_read_result_callback(
             const Spec::Gpio& gpio, const View::GpioDigital& data) override {
-            if (gpio == Spec::kGpios.kUart0Tx) {
+            if (gpio == Spec::kGpios.kSpiI2cSocket1) {
                 micro_switch_.store_status(!data.high);
                 return;
             }
@@ -382,7 +382,7 @@ private:
         }
 
         static constexpr std::array<const Spec::Gpio*, kChassisAxisCount> kChassisLimitGpios{
-            &Spec::kGpios.kSpiI2cSocket1, // ch5: front_left
+            &Spec::kGpios.kUart0Tx,      // ch12: front_left (原 ch5 已借给 carriage)
             &Spec::kGpios.kSpiI2cSocket3, // ch7: front_right
             &Spec::kGpios.kSpiI2cSocket2, // ch6: back_left
             &Spec::kGpios.kSpiI2cSocket4, // ch8: back_right

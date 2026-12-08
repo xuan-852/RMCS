@@ -1,0 +1,91 @@
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DartDualLauncher -> hardware
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+      # 硬件验证通过后，再按阶段叠加底层控制器、动作组件与 DartAgent（参考 dart_new_launcher.yaml）
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DartDualLauncher（C 板 + Lite 板 双板硬件配置）
+#
+#   C 板 (CBoard):
+#     CAN1 (0x200) : ID1=back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=back_right
+#     CAN2         : 预留给后续接入的 LK 电机
+#     PWM3         : trigger_servo (50Hz, 1.90ms~2.07ms; 未接入控制器时默认锁在 1.0)
+#     PWM1 / PWM2  : 4z 后左(back_left) / 后右(back_right) 底部微动（上拉、按下低电平有效）
+#
+#   Lite 板 (RmcsBoardLite):
+#     CAN0 (0x200) : ID1=yaw, ID2=carriage(reversed), ID3=front_left, ID4=front_right
+#     UART0 RX/TX  : 4z 前左(front_left) / 前右(front_right) 底部微动（上拉、按下低电平有效）
+#     UART1 RX     : carriage 弹舱微动（上拉、按下低电平有效；UART1 TX 预留备用）
+#
+#   注意：双板接入同一上位机时，务必分别填写两块板的 USB 序列号 (board_serial_*)，
+#         imu_source 请选择刚性固连在底盘机架（不随 Yaw 旋转）的那块板子。
+# ─────────────────────────────────────────────────────────────────────────────
+hardware:
+  ros__parameters:
+    board_serial_c_board: ""       # C 板 USB 序列号（必填以防多板枚举错位）
+    board_serial_lite_board: ""    # Lite 板 USB 序列号（必填以防多板枚举错位）
+    dr16_source: "c_board"         # c_board | lite_board（DR16 接收机接在哪块板）
+    imu_source: "lite_board"       # c_board | lite_board（哪块板固连在底盘负责提供俯仰/横滚角）
+    imu_swap_axes: false
+    imu_pitch_sign: 1.0
+    imu_roll_sign: 1.0
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 硬件联调观察列表（配合 Foxglove / ros2 topic echo 检查全部反馈后再叠加控制器）
+# ─────────────────────────────────────────────────────────────────────────────
+value_broadcaster:
+  ros__parameters:
+    forward_list:
+      # 遥控器与急停互锁状态
+      - /dart/remote/switch_left
+      - /dart/remote/switch_right
+      - /dart/remote/valid
+      - /remote/rotary_knob
+      - /dart/trigger_servo/value
+
+      # 微动开关（弹舱 + 4z 四腿底部微动）
+      - /dart/micro_switch/observed
+      - /dart/chassis/front_left_motor/bottom_limit_observed
+      - /dart/chassis/front_right_motor/bottom_limit_observed
+      - /dart/chassis/back_left_motor/bottom_limit_observed
+      - /dart/chassis/back_right_motor/bottom_limit_observed
+
+      # 底盘 IMU 姿态
+      - /dart/chassis/imu/pitch
+      - /dart/chassis/imu/roll
+      - /dart/chassis/imu/pitch_rate
+      - /dart/chassis/imu/roll_rate
+
+      # 同步带（C 板 CAN1: ID2 / ID3）
+      - /dart/belt/left_motor/angle
+      - /dart/belt/right_motor/angle
+      - /dart/belt/left_motor/velocity
+      - /dart/belt/right_motor/velocity
+      - /dart/belt/left_motor/torque
+      - /dart/belt/right_motor/torque
+
+      # Yaw & 弹舱（Lite 板 CAN0: ID1 / ID2）
+      - /dart/yaw_motor/angle
+      - /dart/yaw_motor/velocity
+      - /dart/yaw_motor/torque
+      - /dart/carriage_motor/angle
+      - /dart/carriage_motor/encoder_angle
+      - /dart/carriage_motor/velocity
+      - /dart/carriage_motor/torque
+
+      # 4z 底盘四电机（前两路 Lite 板 CAN0 ID3/4，后两路 C 板 CAN1 ID1/4）
+      - /dart/chassis/front_left_motor/angle
+      - /dart/chassis/front_right_motor/angle
+      - /dart/chassis/back_left_motor/angle
+      - /dart/chassis/back_right_motor/angle
+      - /dart/chassis/front_left_motor/velocity
+      - /dart/chassis/front_right_motor/velocity
+      - /dart/chassis/back_left_motor/velocity
+      - /dart/chassis/back_right_motor/velocity
+      - /dart/chassis/front_left_motor/torque
+      - /dart/chassis/front_right_motor/torque
+      - /dart/chassis/back_left_motor/torque
+      - /dart/chassis/back_right_motor/torque
