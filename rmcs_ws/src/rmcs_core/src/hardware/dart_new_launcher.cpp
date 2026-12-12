@@ -28,7 +28,7 @@ namespace rmcs_core::hardware {
 //   硬件端口映射：
 //     - CAN1 (0x200): ID1=back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=back_right
 //     - CAN2 (0x200): ID1=yaw,       ID2=carriage,  ID3=front_left,           ID4=front_right
-//     - PWM3        : trigger_servo (50Hz, 1.90~2.07ms)
+//     - PWM3        : trigger_servo (50Hz；0.0/1.0 对应脉宽由参数 trigger_servo_{free,lock}_us 指定)
 //     - SpiI2cSocket1(5)              : carriage 微动开关（原 4z 左前借用；上拉，按下低电平有效）
 //     - Uart0Tx(12)/Socket3(7)/2(6)/4(8): 4z 左前/右前/左后/右后底部微动（上拉，按下低电平有效）
 //     - 板载 Bmi088 : 输出 /dart/chassis/imu/{pitch,roll,pitch_rate,roll_rate}
@@ -73,6 +73,7 @@ private:
         explicit CommandComponent(DartNewLauncher& owner)
             : owner_(owner) {}
 
+        void before_updating() override { owner_.command_before_updating(); }
         void update() override { owner_.command_update(); }
 
     private:
@@ -80,6 +81,13 @@ private:
     };
 
     struct DartBoard final : librmcs::board::RmcsBoardPro::Callback {
+        static double read_servo_high_ms(
+            rclcpp::Node& node, const char* param_name, double default_us) {
+            double pulse_us = default_us;
+            node.get_parameter_or(param_name, pulse_us, default_us);
+            return std::clamp(pulse_us, 500.0, 2500.0) / 1000.0;
+        }
+
         explicit DartBoard(
             DartNewLauncher& launcher, rmcs_executor::Component& launcher_command,
             std::string_view board_serial = {})
@@ -103,7 +111,11 @@ private:
             , belt_right_motor_(launcher, launcher_command, "/dart/belt/right_motor")
             , yaw_motor_(launcher, launcher_command, "/dart/yaw_motor")
             , remote_control_(launcher)
-            , trigger_servo_{launcher_command, "/dart/trigger_servo", 20.0, 1.90, 2.07} {
+            , servo_free_ms_(read_servo_high_ms(launcher, "trigger_servo_free_us", 1970.0))
+            , servo_lock_ms_(read_servo_high_ms(launcher, "trigger_servo_lock_us", 2060.0))
+            , trigger_servo_{
+                  launcher_command, "/dart/trigger_servo", 20.0, servo_free_ms_, servo_lock_ms_,
+                  /*required=*/false} {
 
             launcher.get_parameter_or("imu_swap_axes", imu_swap_axes_, false);
             launcher.get_parameter_or("imu_pitch_sign", imu_pitch_sign_, 1.0);
@@ -175,7 +187,7 @@ private:
             // 微动开关全部上拉、按下低电平有效（已通过 pwm_test 实测确认）：
             //   carriage: SpiI2cSocket1(ch5，借用原 4z 左前接口)
             //   4z fl/fr/bl/br: Uart0Tx(ch12)/SpiI2cSocket3(ch7)/2(ch6)/4(ch8)
-            // 扳机舵机：PWM3 (50Hz, 1.90~2.07ms)，上电默认锁住
+            // 扳机舵机：PWM3 (50Hz)，上电默认锁住（1.0）
             {
                 auto init_tx = board_->start_transmit();
                 constexpr std::uint16_t kReadPeriodMs = 10;
@@ -199,7 +211,18 @@ private:
                 logger_,
                 "[DartNewLauncher] ready (CAN1: ID1=BL, ID2=belt_L, ID3=belt_R, ID4=BR; "
                 "CAN2: ID1=yaw, ID2=carriage, ID3=FL, ID4=FR; "
-                "switches: carriage=SpiI2cSocket1(5), 4z=ch12/ch7/ch6/ch8; PWM3=trigger)");
+                "switches: carriage=SpiI2cSocket1(5), 4z=ch12/ch7/ch6/ch8; "
+                "PWM3 servo: free=%.0fus lock=%.0fus)",
+                servo_free_ms_ * 1000.0, servo_lock_ms_ * 1000.0);
+        }
+
+        void bind_optional_command_inputs() {
+            if (!trigger_servo_.ready()) {
+                trigger_servo_.bind_fallback(1.0);
+                RCLCPP_WARN(
+                    logger_,
+                    "[DartNewLauncher] \"/dart/trigger_servo/value\" unbound, locked at 1.0");
+            }
         }
 
         void update() {
@@ -293,7 +316,7 @@ private:
 
             *applied_torque_ = carriage_motor_.control_torque();
 
-            // 扳机舵机：Board Pro 硬件 PWM3（0.0=1900us 发射, 1.0=2070us 锁住；断控/急停强制锁住）
+            // 扳机舵机：Board Pro 硬件 PWM3（0.0=释放, 1.0=锁住；断控/急停强制锁住）
             builder.gpio_analog_write(
                 Spec::kGpios.kPwm3,
                 librmcs::data::GpioAnalogDataView{
@@ -413,6 +436,8 @@ private:
         device::DjiMotor yaw_motor_;
         device::Dr16 dr16_;
         device::RemoteControl remote_control_;
+        double servo_free_ms_{1.97};
+        double servo_lock_ms_{2.06};
         device::PWMServo trigger_servo_;
 
         OutputInterface<double> remote_switch_left_;
@@ -425,6 +450,7 @@ private:
         std::unique_ptr<librmcs::board::RmcsBoardPro> board_;
     };
 
+    void command_before_updating() { dart_board_->bind_optional_command_inputs(); }
     void command_update() { dart_board_->command_update(); }
 
     std::shared_ptr<CommandComponent> command_component_;

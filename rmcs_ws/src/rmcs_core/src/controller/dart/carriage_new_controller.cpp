@@ -65,18 +65,11 @@ public:
     void update() override {
         if (manual_->is_manual()) {
             position_pid_.reset();
-            const double val = manual_->value();
-            const double up_scale =
-                manual_velocity_sensitivity_ > 0.0
-                    ? std::min(manual_velocity_sensitivity_, manual_up_max_velocity_)
-                    : manual_velocity_sensitivity_;
-            const double raw_vel = (val > 0.0 ? up_scale : manual_velocity_sensitivity_) * val;
-            const double limited_vel = std::min(raw_vel, manual_up_max_velocity_);
-            // 微动开关已触发时禁止手动继续向上，只允许静止或向下退离
-            *control_velocity_ = (*micro_switch_ && limited_vel > 0.0) ? 0.0 : limited_vel;
+            *control_velocity_ = compute_manual_velocity();
             return;
         }
 
+        // 自动定速（HOME / HOLD）需允许压住微动开关确认 30ms，不能在此做开关互锁
         const double direct_vel = *cmd_velocity_;
         if (std::isfinite(direct_vel)) {
             position_pid_.reset();
@@ -91,6 +84,17 @@ public:
     }
 
 private:
+    // 手动正速度向微动开关方向运动：满行程平滑限速至 manual_up_max_velocity_，并在开关触发后禁止继续上顶
+    double compute_manual_velocity() const {
+        const double raw_vel = manual_velocity_sensitivity_ * manual_->value();
+        if (raw_vel <= 0.0)
+            return raw_vel;
+        if (*micro_switch_)
+            return 0.0;
+        const double abs_sens = std::abs(manual_velocity_sensitivity_);
+        const double scale = abs_sens > 1e-6 ? std::min(1.0, manual_up_max_velocity_ / abs_sens) : 0.0;
+        return raw_vel * scale;
+    }
     template <typename T, typename V>
     void bind_or(InputInterface<T>& interface, V&& value, const char* name) {
         if (interface.ready())

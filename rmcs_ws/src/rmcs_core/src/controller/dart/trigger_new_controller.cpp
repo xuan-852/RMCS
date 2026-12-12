@@ -15,14 +15,15 @@ namespace rmcs_core::controller::dart {
 // TriggerNewController
 //   Board Pro 新镖架扳机舵机控制器。
 //   输出归一化位置 /dart/trigger_servo/value ∈ [0.0, 1.0]：
-//     - 0.0 → 1900 us（释放/发射）
-//     - 1.0 → 2050 us（锁住）
+//     - 0.0 = FREE（释放/发射）
+//     - 1.0 = LOCK（锁住）
+//   实际 PWM 脉宽由硬件层 hardware.trigger_servo_{free,lock}_us 参数决定。
 //
 //   手动滚轮采用「拨到最右上升沿切换并保持」逻辑（适配 DR16 自动回弹滚轮）：
-//     - 使能初始状态为 initial_value（默认 0.0 → 1900 us）；
+//     - 使能初始状态为 initial_value（默认 0.0 = FREE）；
 //     - 每次拨到最右越过 wheel_trigger_threshold，触发一次 0.0 ⇄ 1.0 循环切换，
 //       滚轮回弹到 wheel_release_threshold 以下后解锁下一次触发；
-//     - 遥控断联 / 双下急停时由 safe_lock_value（及硬件层 motor_disabled_）强制锁在 1.0（2050 us）。
+//     - 遥控断联 / 双下急停时由 safe_lock_value（及硬件层 motor_disabled_）强制锁在 1.0。
 // ─────────────────────────────────────────────────────────────────────────────
 class TriggerNewController
     : public rmcs_executor::Component
@@ -108,7 +109,7 @@ private:
             toggled_value_ = (toggled_value_ < 0.5) ? 1.0 : 0.0;
             RCLCPP_INFO(
                 get_logger(), "[TriggerNewController] wheel toggle -> %.1f (%s)",
-                toggled_value_, toggled_value_ >= 0.5 ? "LOCK 2050us" : "FREE 1900us");
+                toggled_value_, toggled_value_ >= 0.5 ? "LOCK" : "FREE");
         } else if (wheel_pressed_ && signed_knob <= wheel_release_threshold_) {
             wheel_pressed_ = false;
         }

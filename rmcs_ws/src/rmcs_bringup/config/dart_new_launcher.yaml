@@ -33,18 +33,20 @@ hardware:
     imu_swap_axes: false
     imu_pitch_sign: 1.0
     imu_roll_sign: 1.0
-    # 硬件端口、电机 ID/减速比/方向及微动开关配置已写死在 DartNewLauncher 代码中：
+    trigger_servo_free_us: 1970.0  # 0.0 = 释放/发射脉宽 (us)
+    trigger_servo_lock_us: 2060.0  # 1.0 = 锁住脉宽 (us)
+    # 硬件端口、电机 ID/减速比/方向及微动开关配置在 DartNewLauncher 代码中：
     #   CAN1: ID1=chassis_back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=chassis_back_right
     #   CAN2: ID1=yaw, ID2=carriage, ID3=chassis_front_left, ID4=chassis_front_right
-    #   PWM3: trigger_servo 50Hz (0.0=1900us 发射 ~ 1.0=2050us 锁住)
+    #   PWM3: trigger_servo 50Hz (脉宽由上方 trigger_servo_{free,lock}_us 指定)
     #   GPIO: SpiI2cSocket1(ch5)=弹舱微动（借用原左前口）, Uart0Tx(ch12)/Socket3(ch7)/2(ch6)/4(ch8)=4z底盘左前/右前/左后/右后微动（均上拉、低电平有效）
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CarriageNewController
 #
-# 纯执行器：把目标速度转发给弹舱电机，把标零请求转发给硬件层。
-# 归零流程（撞开关 → 退离 → 标零）由上位机 dart-init 任务推进。
-# 手动档位由控制器内的 kManual 说明书声明，经 ManualDispatcher 分发。
+#   - 手动档（左 UP + 右 MID，右摇杆 Y 轴）：向上限速并做微动开关防撞互锁；
+#   - 自动定速（HOME / HOLD）：透传 cmd_velocity（复位位置外环）；
+#   - 自动定位（cmd_velocity 为 NaN）：读取 encoder_angle 与 cmd_target_encoder 跑位置外环 PID。
 # ─────────────────────────────────────────────────────────────────────────────
 carriage_new_controller:
   ros__parameters:
@@ -114,8 +116,8 @@ yaw_motor_velocity_pid:
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TriggerNewController
-#   扳机舵机（Board Pro PWM3）：
-#     /dart/trigger_servo/value ∈ [0.0, 1.0] → 1900 us（发射）~ 2050 us（锁住）
+#   扳机舵机控制（归一化 [0.0, 1.0]，物理脉宽由 hardware.trigger_servo_{free,lock}_us 决定）：
+#     0.0 = 释放/发射，1.0 = 锁住
 # ─────────────────────────────────────────────────────────────────────────────
 trigger_new_controller:
   ros__parameters:
@@ -123,8 +125,8 @@ trigger_new_controller:
     wheel_invert: false           # 若向最右拨不是正方向（未触发切换），改 true 即可
     wheel_trigger_threshold: 0.75 # 滚轮拨到最右触发切换阈值
     wheel_release_threshold: 0.45 # 滚轮回弹低于此值才允许下一次切换（防抖）
-    initial_value: 0.0            # 使能后初始态：0.0=1900us 发射/释放；按最右循环切换 0.0 ⇄ 1.0
-    safe_lock_value: 1.0          # 断控/双下急停默认安全位（1.0 = 2050us 锁住）
+    initial_value: 0.0            # 使能后初始态：0.0=释放/发射；按最右循环切换 0.0 ⇄ 1.0
+    safe_lock_value: 1.0          # 断控/双下急停默认安全位（1.0=锁住）
 
 # ─────────────────────────────────────────────────────────────────────────────
 # BeltNewController
@@ -334,12 +336,13 @@ value_broadcaster:
 #   DartAgent               : rmcs_dart_automation/src/manager/new_dart/new_dart_manager.cpp
 #   任务剧本                : rmcs_dart_automation/include/rmcs_dart_guidance/new_dart/new_dart_tasks.hpp
 #
-# 命令由 DartAgentRemoteBridge 从 DR16 拨杆翻译而来（照抄老镖架语义）：
-#   左 DOWN → MIDDLE         → recover             解锁 FAILED + 清发射计数 + 自动归零
-#   左 MID  + 右 MID→DOWN    → dart-launch-prepare 准备 ⇄ 取消（toggle）
-#   左 MID  + 右 MID→UP      → dart-fire           发射
-#   左 UP   + 右 MID         → 手动档，桥静默（DartAgent 自动中止运行中任务）
-#   左右双下                 → 静默，硬件层全电机 NaN 急停（DartAgent 锁定 FAILED）
+# 三层拨杆布局由 DartAgentRemoteBridge（受 bridge_mode 控制）翻译而来：
+#   左 UP                    → stop   手动层（摇杆手控，中止自动任务回 IDLE）
+#   左 DOWN                  → 安全/标定层：
+#     左右双下               → cancel 硬件全电机 NaN 急停 + 锁 ERROR
+#     离开双下               → recover 仅解锁 ERROR 回 IDLE（不自动跑电机）
+#     左 DOWN + 右 MID→UP    → match: dart-init / carriage_test: dart-carriage-home
+#   左 MID                   → 执行层（切入本身不触发动作，match 跑准备/发射，carriage_test 跑定位回位）
 # ─────────────────────────────────────────────────────────────────────────────
 belt_action:
   ros__parameters:
@@ -355,19 +358,10 @@ belt_action:
 
 carriage_action:
   ros__parameters:
-    # 归零算法显式切换入口：
-    #   "single"       = 单次微动开关触碰后退离
-    #   "multi_sample" = 多段触碰微动开关（带离群值丢弃重试）取均值后退离
-    carriage_home_mode: "single"                # single | multi_sample
-    carriage_home_velocity: 2.0               # 第1次寻微动开关速度（low speed 提高重复精度）
-    carriage_home_sample_velocity: 1.0        # multi_sample 第2~N次低速复触速度（0则沿用 home_velocity）
-    carriage_back_off_velocity: -1.5          # 开关触发后反向退离速度
-    carriage_back_off_distance: 0             # 0=直接停在触发位置不回退；>0=最终退离脉冲数（counts）
-    carriage_home_sample_count: 3             # multi_sample 采样次数（默认3段取平均）
-    carriage_home_sample_back_off_distance: 1500  # 样本间短退离脉冲数（且强制等待开关释放后再复触）
-    carriage_home_sample_tolerance: 1000      # 相对第1次采样的最大允许偏差（counts，超限弃用重试）
-    carriage_home_max_retries: 5              # 异常丢弃最大重试次数
-    carriage_position_tolerance: 100          # 到位容差（counts）
+    carriage_home_velocity: 2.0        # 单次寻微动开关速度（low speed 提高重复精度）
+    carriage_back_off_velocity: -1.5   # 开关触发后反向退离速度
+    carriage_back_off_distance: 0      # 0=直接停在触发位置不回退；>0=最终退离脉冲数（counts）
+    carriage_position_tolerance: 100   # 到位容差（counts）
     carriage_position_settle_ticks: 500
 
 chassis_action:
@@ -415,3 +409,9 @@ dart_agent:
     dart_6_carriage_staypoint: 0
     dart_7_carriage_staypoint: 0
     belt_trigger_distance: 50.5      # 顶部 → 扳机位相对位移（全行程约 51.48，先留余量测试）
+
+dart_agent_remote_bridge:
+  ros__parameters:
+    # "match"（比赛流程） | "carriage_test"（弹舱闭环测试）
+    bridge_mode: "carriage_test"
+    carriage_test_auto_return_on_mid: true  # 手动拉开后切回左 MID 自动回到上次 /carriage/goto 目标

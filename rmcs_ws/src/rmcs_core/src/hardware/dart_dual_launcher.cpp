@@ -14,6 +14,7 @@
 #include "hardware/device/dji_motor.hpp"
 #include "hardware/device/dr16.hpp"
 #include "hardware/device/limit_switch.hpp"
+#include "hardware/device/pwm_servo.hpp"
 #include "hardware/device/remote_control.hpp"
 
 #include <librmcs/board/c_board.hpp>
@@ -36,7 +37,7 @@ namespace rmcs_core::hardware {
 //     1) C 板（CBoard）：
 //        - CAN1 (0x200): ID1=back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=back_right
 //        - CAN2        : 预留给后续接入的 LK 电机
-//        - PWM3        : trigger_servo (50Hz, 1.90~2.07ms)
+//        - PWM3        : trigger_servo (50Hz；0.0/1.0 对应脉宽由参数 trigger_servo_{free,lock}_us 指定)
 //        - PWM1 / PWM2 : 4z 后左 / 后右底部微动开关（上拉、按下低电平有效）
 //     2) Lite 板（RmcsBoardLite）：
 //        - CAN0 (0x200): ID1=yaw, ID2=carriage(reversed), ID3=front_left, ID4=front_right
@@ -102,6 +103,8 @@ private:
         bool imu_swap_axes{false};
         double imu_pitch_sign{1.0};
         double imu_roll_sign{1.0};
+        double servo_free_ms{1.97};
+        double servo_lock_ms{2.06};
     };
 
     class CommandComponent : public rmcs_executor::Component {
@@ -144,9 +147,10 @@ private:
             , belt_left_motor_(launcher, command, "/dart/belt/left_motor")
             , belt_right_motor_(launcher, command, "/dart/belt/right_motor")
             , yaw_motor_(launcher, command, "/dart/yaw_motor")
-            , remote_control_(launcher) {
-
-            command.register_input("/dart/trigger_servo/value", trigger_servo_value_, false);
+            , remote_control_(launcher)
+            , trigger_servo_{
+                  command, "/dart/trigger_servo", 20.0, config.servo_free_ms, config.servo_lock_ms,
+                  /*required=*/false} {
 
             launcher.register_output("/dart/micro_switch/observed", micro_switch_observed_, 0.0);
             for (std::size_t i = 0; i < kChassisAxisCount; ++i) {
@@ -169,8 +173,8 @@ private:
         }
 
         void bind_optional_command_inputs() {
-            if (!trigger_servo_value_.ready()) {
-                trigger_servo_value_.make_and_bind_directly(1.0);
+            if (!trigger_servo_.ready()) {
+                trigger_servo_.bind_fallback(1.0);
                 RCLCPP_WARN(
                     logger_,
                     "[DartDualLauncher] \"/dart/trigger_servo/value\" unbound, locked at 1.0");
@@ -213,18 +217,8 @@ private:
         }
 
         [[nodiscard]] std::uint16_t trigger_servo_duty_cycle() const {
-            const double normalized = motor_disabled_ ? 1.0 : *trigger_servo_value_;
-            return servo_duty_cycle(normalized);
-        }
-
-        [[nodiscard]] static std::uint16_t servo_duty_cycle(double value) {
-            constexpr double kCycleMs = 20.0;
-            constexpr double kMinHighMs = 1.90;
-            constexpr double kMaxHighMs = 2.07;
-            const double clamped = std::clamp(value, 0.0, 1.0);
-            const double high_ms = kMinHighMs + clamped * (kMaxHighMs - kMinHighMs);
-            return static_cast<std::uint16_t>(
-                std::round((high_ms / kCycleMs) * std::numeric_limits<std::uint16_t>::max()));
+            return motor_disabled_ ? trigger_servo_.generate_duty_cycle(1.0)
+                                   : trigger_servo_.generate_duty_cycle();
         }
 
         rclcpp::Logger logger_;
@@ -249,7 +243,7 @@ private:
         device::DjiMotor yaw_motor_;
         device::Dr16 dr16_;
         device::RemoteControl remote_control_;
-        InputInterface<double> trigger_servo_value_;
+        device::PWMServo trigger_servo_;
 
         OutputInterface<double> remote_switch_left_;
         OutputInterface<double> remote_switch_right_;
@@ -360,7 +354,8 @@ private:
             init_tx.gpio_digital_read(Spec::kGpios.kPwm2, kLimitReadCfg);
             init_tx.gpio_analog_write(
                 Spec::kGpios.kPwm3,
-                librmcs::data::GpioAnalogDataView{.value = LauncherDevices::servo_duty_cycle(1.0)});
+                librmcs::data::GpioAnalogDataView{
+                    .value = devices_.trigger_servo_.generate_duty_cycle(1.0)});
         }
 
         void transmit() {
@@ -535,6 +530,13 @@ private:
         get_parameter_or("imu_swap_axes", config.imu_swap_axes, false);
         get_parameter_or("imu_pitch_sign", config.imu_pitch_sign, 1.0);
         get_parameter_or("imu_roll_sign", config.imu_roll_sign, 1.0);
+
+        double free_us = 1970.0;
+        double lock_us = 2060.0;
+        get_parameter_or("trigger_servo_free_us", free_us, 1970.0);
+        get_parameter_or("trigger_servo_lock_us", lock_us, 2060.0);
+        config.servo_free_ms = std::clamp(free_us, 500.0, 2500.0) / 1000.0;
+        config.servo_lock_ms = std::clamp(lock_us, 500.0, 2500.0) / 1000.0;
         return config;
     }
 

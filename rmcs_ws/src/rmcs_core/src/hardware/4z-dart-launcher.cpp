@@ -147,24 +147,24 @@ private:
                 Spec::kGpios.kPwm3,
                 librmcs::data::GpioAnalogDataView{.value = trigger_servo_.generate_duty_cycle()});
 
-            // CAN1：供弹升降 2 路 LK MG4005E（0x141 / 0x145；原 CAN3，C 板无 CAN3 故接空出的 CAN1）
+            // CAN2：供弹升降 2 路 LK MG4005E（0x141 / 0x145；原 CAN3，现与 DartNewLauncher 的 CAN1/CAN2 分工会对齐）
             builder.can_transmit(
-                Spec::kCans.kCan1,
+                Spec::kCans.kCan2,
                 {
                     .can_id = 0x141,
                     .can_data = filling_lift_motor_[0].generate_command().as_bytes(),
                 });
 
             builder.can_transmit(
-                Spec::kCans.kCan1,
+                Spec::kCans.kCan2,
                 {
                     .can_id = 0x145,
                     .can_data = filling_lift_motor_[1].generate_command().as_bytes(),
                 });
 
-            // CAN2：上装 4 路 DJI M3508（与老镖一致：ID1=yaw, ID2=trigger, ID3=belt_L, ID4=belt_R）
+            // CAN1：上装 4 路 DJI M3508（与 DartNewLauncher 一致：ID1=yaw, ID2=trigger, ID3=belt_L, ID4=belt_R）
             builder.can_transmit(
-                Spec::kCans.kCan2, //
+                Spec::kCans.kCan1, //
                 {
                     .can_id = 0x200,
                     .can_data =
@@ -197,7 +197,7 @@ private:
 
             auto can_id = data.can_id;
 
-            if (can == Spec::kCans.kCan1) {
+            if (can == Spec::kCans.kCan2) {
                 if (can_id == 0x141) {
                     filling_lift_motor_[0].store_status(data.can_data);
                 } else if (can_id == 0x145) {
@@ -205,7 +205,7 @@ private:
                 }
             }
 
-            if (can == Spec::kCans.kCan2) {
+            if (can == Spec::kCans.kCan1) {
                 if (can_id == 0x201) {
                     yaw_motor_.store_status(data.can_data);
                 } else if (can_id == 0x202) {

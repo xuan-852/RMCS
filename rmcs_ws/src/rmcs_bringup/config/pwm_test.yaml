@@ -36,7 +36,7 @@ pwm_tester:
     #   digital_pulse  : 软件翻转方波
     #   analog         : 直接按 high_us/(high_us+low_us) 写占空比（0~3）
     #   off            : 不输出，仅监听输入 IO
-    mode: "off"
+    mode: "hw_servo_sweep"
 
     # 输出目标通道（仅允许 0~10；hw_servo / hw_servo_sweep / analog 仅允许 0~3）：
     #   0=Pwm0  1=Pwm1  2=Pwm2  3=Pwm3
@@ -45,8 +45,8 @@ pwm_tester:
 
     freq_hz: 50.0             # 舵机 50Hz (20ms 周期)
     pulse_us: 2050.0          # 初始中位脉宽（支持 ros2 param set /pwm_tester pulse_us 动态修改）//1900
-    sweep_min_us: 500.0
-    sweep_max_us: 2500.0
+    sweep_min_us: 2060.0      # 2060.0 1970.0(放)
+    sweep_max_us: 2060.0
     sweep_step_us: 250.0
     sweep_hold_s: 3.0
 
