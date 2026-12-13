@@ -78,8 +78,12 @@ public:
         }
 
         // carriage_motor_ 配置为 set_reversed()，正速度使 encoder_angle_ 减小，故 error = 当前 - 目标
+        // error>0：向微动开关方向（向上，沿用已标定参数）；error<0：远离开关（向下，使用独立参数）
         const int64_t error = *encoder_angle_ - *cmd_target_encoder_;
-        const double pid_vel = position_pid_.update(static_cast<double>(error));
+        const bool going_down = error < 0;
+        auto& active_pid = going_down ? position_pid_down_ : position_pid_;
+        (going_down ? position_pid_ : position_pid_down_).reset();
+        const double pid_vel = active_pid.update(static_cast<double>(error));
         *control_velocity_ = std::isfinite(pid_vel) ? pid_vel : 0.0;
     }
 
@@ -122,6 +126,19 @@ private:
         max_vel = std::abs(max_vel);
         position_pid_.output_min = -max_vel;
         position_pid_.output_max = max_vel;
+
+        // 向下（远离微动开关）独立参数，默认复用老镖架 carriage_position_*：kp 0.005 / ki 0.00025
+        position_pid_down_ =
+            pid::make_pid_calculator(*this, "carriage_down_position_", 0.005, 0.00025, 0.0);
+        if (!has_parameter("carriage_down_position_integral_min")
+            && std::isfinite(position_pid_down_.integral_max)) {
+            position_pid_down_.integral_min = -std::abs(position_pid_down_.integral_max);
+        }
+        double down_max_vel = 20.0;
+        get_parameter_or("carriage_down_position_max_velocity", down_max_vel, 20.0);
+        down_max_vel = std::abs(down_max_vel);
+        position_pid_down_.output_min = -down_max_vel;
+        position_pid_down_.output_max = down_max_vel;
     }
 
     // ── 说明书 ────────────────────────────────────────────────────────────────
@@ -152,6 +169,7 @@ private:
     OutputInterface<double> control_velocity_;
 
     pid::PidCalculator position_pid_{0.005, 0.00025, 0.0};
+    pid::PidCalculator position_pid_down_{0.005, 0.00025, 0.0};
 
     // 手动
     double manual_velocity_sensitivity_{};

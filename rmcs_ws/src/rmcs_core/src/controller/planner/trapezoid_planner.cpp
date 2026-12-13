@@ -39,12 +39,19 @@ public:
         max_velocity_ = std::max(std::abs(get_parameter("max_velocity").as_double()), 1e-6);
         max_acceleration_ = std::max(std::abs(get_parameter("max_acceleration").as_double()), 1e-6);
         get_parameter("dt", fallback_dt_);
+
+        // 可选角度闭环（默认全 0 = 关闭，行为与原梯形规划完全一致）
+        get_parameter_or("pos_kp", pos_kp_, 0.0);
+        get_parameter_or("pos_ki", pos_ki_, 0.0);
+        get_parameter_or("pos_i_max", pos_i_max_, 0.0);
+        get_parameter_or("pos_i_window", pos_i_window_, 1.0);
     }
 
     void update() override {
         const double passthrough = *passthrough_;
         if (std::isfinite(passthrough)) {
             last_velocity_ = passthrough;
+            pos_integral_ = 0.0;
             *control_ = passthrough;
             return;
         }
@@ -56,6 +63,7 @@ public:
                             : fallback_dt_;
         if (!std::isfinite(meas) || !std::isfinite(target) || !(dt > 0.0)) {
             last_velocity_ = 0.0;
+            pos_integral_ = 0.0;
             *control_ = kNan;
             return;
         }
@@ -74,7 +82,23 @@ public:
         const double v_des = (dist <= 1e-5) ? 0.0 : dir * std::min(v_limit, v_brake);
 
         last_velocity_ += std::clamp(v_des - last_velocity_, -max_dv, max_dv);
-        *control_ = last_velocity_;
+
+        // 角度闭环：梯形速度之上叠加 P（角度误差）+ I（仅进入窗口后积分，消除弹簧负载稳态差）
+        // 积分项不进入 last_velocity_，不影响梯形斜坡状态。
+        double v_out = last_velocity_;
+        if (pos_kp_ > 0.0 || pos_ki_ > 0.0) {
+            if (dist <= pos_i_window_ && dist > 1e-5) {
+                pos_integral_ = std::clamp(
+                    pos_integral_ + pos_ki_ * err * dt, -pos_i_max_, pos_i_max_);
+            } else if (dist > pos_i_window_) {
+                pos_integral_ = 0.0;
+            } else {
+                pos_integral_ *= 0.99; // 到位后缓慢泄放，避免突变
+            }
+            v_out += pos_kp_ * err + pos_integral_;
+            v_out = std::clamp(v_out, -v_limit, v_limit);
+        }
+        *control_ = v_out;
     }
 
 private:
@@ -92,6 +116,12 @@ private:
     double max_acceleration_{20.0};
     double fallback_dt_{0.001};
     double last_velocity_{0.0};
+
+    double pos_kp_{0.0};       // (rad/s)/rad，角度误差比例
+    double pos_ki_{0.0};       // (rad/s)/(rad·s)，角度误差积分
+    double pos_i_max_{0.0};    // 积分项上限（rad/s）
+    double pos_i_window_{1.0}; // 仅当 |误差| 小于此值（rad）才积分
+    double pos_integral_{0.0};
 };
 
 } // namespace rmcs_core::controller::planner

@@ -33,7 +33,7 @@ hardware:
     imu_swap_axes: false
     imu_pitch_sign: 1.0
     imu_roll_sign: 1.0
-    trigger_servo_free_us: 1970.0  # 0.0 = 释放/发射脉宽 (us)
+    trigger_servo_free_us: 1900.0  # 0.0 = 释放/发射脉宽 (us)
     trigger_servo_lock_us: 2060.0  # 1.0 = 锁住脉宽 (us)
     # 硬件端口、电机 ID/减速比/方向及微动开关配置在 DartNewLauncher 代码中：
     #   CAN1: ID1=chassis_back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=chassis_back_right
@@ -67,6 +67,13 @@ carriage_new_controller:
     carriage_position_integral_max: 0.5
     carriage_position_max_velocity: 20.0   # 位置环输出速度上限（rad/s）
 
+    # ── 向下（远离微动开关，error<0）独立参数：先复用老镖架 carriage_position_*，实测后再调 ──
+    carriage_down_position_kp: 0.0005
+    carriage_down_position_ki: 0.0000
+    carriage_down_position_kd: 0.0000
+    carriage_down_position_integral_min: -0.5
+    carriage_down_position_integral_max: 0.5
+    carriage_down_position_max_velocity: 20.0
 
 carriage_motor_velocity_pid:
   ros__parameters:
@@ -121,7 +128,7 @@ yaw_motor_velocity_pid:
 # ─────────────────────────────────────────────────────────────────────────────
 trigger_new_controller:
   ros__parameters:
-    wheel_always_active: false    # false=仅手控档(UP+MID)用滚轮，MID+MID 自动档由上位机接管；true=全档位滚轮调试
+    wheel_always_active: true     # true=全档位滚轮调试（此期间 trigger_servo/cmd_value 失效；接真发射前须改回 false）
     wheel_invert: false           # 若向最右拨不是正方向（未触发切换），改 true 即可
     wheel_trigger_threshold: 0.75 # 滚轮拨到最右触发切换阈值
     wheel_release_threshold: 0.45 # 滚轮回弹低于此值才允许下一次切换（防抖）
@@ -177,6 +184,11 @@ belt_left_planner:
     control: /dart/belt/left_motor/cmd_velocity
     max_velocity: 10.0             # rad/s
     max_acceleration: 20.0         # rad/s²
+    # 角度闭环（仅下拉位置模式；归零/上推走 passthrough 不受影响）
+    pos_kp: 3.0                    # (rad/s)/rad
+    pos_ki: 5.0                    # (rad/s)/(rad·s)
+    pos_i_max: 5.0                 # 积分上限 rad/s（≈ 力矩限幅 / 速度环 kp）
+    pos_i_window: 1.5              # rad，进入此误差窗口后才积分
 
 belt_right_planner:
   ros__parameters:
@@ -187,6 +199,11 @@ belt_right_planner:
     control: /dart/belt/right_motor/cmd_velocity
     max_velocity: 10.0
     max_acceleration: 20.0
+    # 角度闭环（仅下拉位置模式；归零/上推走 passthrough 不受影响）
+    pos_kp: 3.0
+    pos_ki: 5.0
+    pos_i_max: 5.0
+    pos_i_window: 1.5
 
 belt_left_velocity_pid:
   ros__parameters:
@@ -204,7 +221,7 @@ belt_right_velocity_pid:
     setpoint: /dart/belt/right_motor/control_velocity
     control: /dart/belt/right_motor/control_torque
     output_abs_limit: /dart/belt/right_motor/control_torque_limit
-    kp: 1.0
+    kp: 1.2
     ki: 0.0
     kd: 0.0
 
@@ -336,19 +353,19 @@ value_broadcaster:
 #   DartAgent               : rmcs_dart_automation/src/manager/new_dart/new_dart_manager.cpp
 #   任务剧本                : rmcs_dart_automation/include/rmcs_dart_guidance/new_dart/new_dart_tasks.hpp
 #
-# 三层拨杆布局由 DartAgentRemoteBridge（受 bridge_mode 控制）翻译而来：
+# 拨杆布局由 DartAgentRemoteBridge 翻译而来（固定行为，无 bridge_mode）：
 #   左 UP                    → stop   手动层（摇杆手控，中止自动任务回 IDLE）
 #   左 DOWN                  → 安全/标定层：
 #     左右双下               → cancel 硬件全电机 NaN 急停 + 锁 ERROR
 #     离开双下               → recover 仅解锁 ERROR 回 IDLE（不自动跑电机）
-#     左 DOWN + 右 MID→UP    → match: dart-init / carriage_test: dart-carriage-home
-#   左 MID                   → 执行层（切入本身不触发动作，match 跑准备/发射，carriage_test 跑定位回位）
+#     左 DOWN + 右 MID→UP    → dart-init（皮带+弹舱归零）
+#   左 MID                   → 执行层：右 MID→DOWN=dart-belt-down（同步带下拉），右 MID→UP=dart-belt-up（同步带回顶）
 # ─────────────────────────────────────────────────────────────────────────────
 belt_action:
   ros__parameters:
     belt_home_velocity: 10.0         # 归零上推速度
     belt_approach_distance: 13.0     # 低速靠近滑块距离（略过 -12.70 碰撞点）
-    belt_approach_velocity: 3.0      # 低速碰滑块速度
+    belt_approach_velocity: 5.0      # 低速碰滑块速度
     belt_down_velocity: 10.0         # 接管滑块后带载下降速度
     belt_up_velocity: 10.0           # 上升速度
     homing_torque_limit: 3.0         # 归零力矩上限（要够大才顶得住）
@@ -408,10 +425,9 @@ dart_agent:
     dart_5_carriage_staypoint: 0
     dart_6_carriage_staypoint: 0
     dart_7_carriage_staypoint: 0
-    belt_trigger_distance: 50.5      # 顶部 → 扳机位相对位移（全行程约 51.48，先留余量测试）
+    belt_trigger_distance: 52.0      # 顶部 → 扳机位相对位移（全行程约 51.48，先留余量测试）
+    # init 归零后弹舱停靠位（相对软件零点原始编码器 counts，正=离开微动开关方向）
+    # 换算：1° ≈ 432.4 counts（8192 × 19 / 360）。实测后填写；0 = 贴开关（等于不挪开）
+    dart_init_carriage_park_rel: 200000
 
-dart_agent_remote_bridge:
-  ros__parameters:
-    # "match"（比赛流程） | "carriage_test"（弹舱闭环测试）
-    bridge_mode: "carriage_test"
-    carriage_test_auto_return_on_mid: true  # 手动拉开后切回左 MID 自动回到上次 /carriage/goto 目标
+# DartAgentRemoteBridge 无参数；拨杆手势见文件顶部“拨杆布局”注释
