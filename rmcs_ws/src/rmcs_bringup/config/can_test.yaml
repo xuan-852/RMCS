@@ -1,20 +1,31 @@
 # ═════════════════════════════════════════════════════════════════════════════
-# C 板 CAN1 ↔ CAN2 双向回环测试配置
+# CanIoBoard V2.0 · C 板独立联调测试配置
 #
-# 用途：验证一块 C 板的 USB 通信与 CAN1 / CAN2 收发硬件是否完好。
-#
-# 接线：
-#   用一根 CAN 线直连 C 板的 CAN1 和 CAN2（CAN1_H ↔ CAN2_H，CAN1_L ↔ CAN2_L）。
-#   不要接任何电机或其他节点。
+# profile 可选：
+#   - terminal   : PB14 输入 + PA5 ADC，默认无输出。当前终端输入命令后回车，? 查看帮助。
+#     high / low 驱动 PA4（先移除接地线）。off 释放输出，等待 READY 和 drive=0 后换线。
+#     pa0 / pa1 / pa2 选择空载舵机，on 从 1500us 开始，+/- 每步 50us，范围 1000..2000us。
+#     mixed 通过组件端口做 20 次回环，要求 PA4 接 PB14、PA2 空载，off 可中止。
+#     min / mid / max 设 1000 / 1500 / 2000us，pwm_pause 仅暂停 PWM 控制帧 500ms。
+#     pause 停发 500ms，恢复只读 READY 后 arm。释放信号不会断开 8.4V 供电。
+#   - minimal_di : 最短联调流程（仅配置 Pin 9 / PB14 上拉、取反、双边沿、3ms 消抖、10ms 周期）
+#   - pwm_demo   : 空载 PWM 示例（TIM2 50Hz + PA0 占空比 0x8000 / 50%）
+#   - dart_io    : 镖架 5 路微动 (Pin 9..13) + TIM2 50Hz + PA0 微秒 PWM (500..2500 us)
 #
 # 启动：
 #   build-rmcs --packages-select rmcs_core rmcs_bringup
 #   set-robot can_test
 #   launch-rmcs
 #
-# 判定：
-#   终端每秒打印一行，看到「✅ 双向收发正常」且 CAN1->CAN2 与 CAN2->CAN1 的
-#   增量接近本周期发送数（默认 1000 帧/秒），即说明该 C 板两路 CAN 均完好。
+# 运行期动态测试（另开终端）：
+#   ros2 param set /can_tester pause_once true       # 停发 500ms（超时后只读重连）
+#   ros2 param set /can_tester pause_pwm_once true   # 仅停发 403/404/405 500ms（保持心跳，测试 PWM 释放）
+#   ros2 param set /can_tester tx_enable false       # 手动停发，保持接收
+#   ros2 param set /can_tester tx_enable true        # 恢复发送
+#   ros2 param set /can_tester pwm_value 32768       # 仅适用于 pwm_demo
+#   ros2 param set /can_tester estop true           # 急停，false 解除后仍保持只读
+#   ros2 param set /can_tester rearm true           # 只读 READY 后明确重新使能
+#   ros2 param set /can_tester reconfigure true      # 触发运行期重配（ver+1）
 # ═════════════════════════════════════════════════════════════════════════════
 rmcs_executor:
   ros__parameters:
@@ -25,7 +36,18 @@ rmcs_executor:
 can_tester:
   ros__parameters:
     board_serial: ""
-    can1_tx_id: 0x301            # CAN1 发此 ID，期望从 CAN2 收到
-    can2_tx_id: 0x302            # CAN2 发此 ID，期望从 CAN1 收到
-    tx_period_ticks: 1           # 每 1 tick 发一对（1000Hz 压力测试）
-    report_period_ticks: 1000    # 每 1000 tick（1s）打印一次统计
+    can_bus: "can1"
+    profile: "terminal"
+    node_id: 0                   # 0 -> 0x400..0x40F
+    session: 0  # 自动生成会话种子
+    arm_after_commit: true
+    heartbeat_period_ms: 10      # 400 心跳 10ms (100Hz)
+    control_period_ms: 10        # 402..405 控制 10ms (100Hz)
+    ack_timeout_ms: 50           # 409 超时重传
+    online_timeout_ms: 300
+    feedback_timeout_ms: 300     # DI 和 ADC 组独立过期，至少为各自上报周期的三倍
+    report_period_ticks: 1000    # 1s 刷新一次状态面板
+
+    tx_enable: true
+    pwm_value: -1  # 使用 profile 默认值，pwm_demo 为 32768，dart_io 为 2060
+    trace_tx: false  # true 时打印 402 PA4 / 403 PA2 指令变化，排查回环用
