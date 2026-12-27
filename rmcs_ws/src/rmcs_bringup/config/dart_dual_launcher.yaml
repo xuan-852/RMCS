@@ -11,6 +11,7 @@ rmcs_executor:
       - rmcs_core::controller::dart::BeltNewController -> belt_new_controller
       - rmcs_core::controller::dart::TriggerNewController -> trigger_new_controller
       - rmcs_core::controller::dart::ChassisNewController -> chassis_new_controller
+      - rmcs_core::controller::dart::FillingNewController -> filling_new_controller
       - rmcs_core::controller::pid::PidController -> carriage_motor_velocity_pid
       - rmcs_core::controller::pid::PidController -> yaw_motor_angle_pid
       - rmcs_core::controller::pid::PidController -> yaw_motor_velocity_pid
@@ -24,25 +25,23 @@ rmcs_executor:
       - rmcs_dart_guidance::v2::BeltActionComponent -> belt_action
       - rmcs_dart_guidance::v2::CarriageActionComponent -> carriage_action
       - rmcs_dart_guidance::v2::ChassisActionComponent -> chassis_action
+      - rmcs_dart_guidance::v2::FillingActionComponent -> filling_action
       - rmcs_dart_guidance::v2::DartAgent -> dart_agent
       - rmcs_dart_guidance::v2::DartAgentRemoteBridge -> dart_agent_remote_bridge
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DartDualLauncher（C 板 + Lite 板 双板硬件配置）
+# DartDualLauncher（C 板 + Lite 板 双板 + CAN IO 扩展板固定接线）
 #
-#   C 板 (CBoard):
-#     CAN1 (0x200) : ID1=back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=back_right
-#     CAN2         : 预留给后续接入的 LK 电机
-#     PWM3         : trigger_servo (50Hz，脉宽见 trigger_servo_{free,lock}_us；未接入控制器时默认锁在 1.0)
-#     PWM1 / PWM2  : 4z 后左(back_left) / 后右(back_right) 底部微动（上拉、按下低电平有效）
+#   C 板 CAN1 : DJI ID1=back_left, ID2=belt_left, ID3=belt_right(reversed), ID4=back_right
+#   C 板 CAN2 : 两颗 LK MG4005Ei10（左 0x141、右 0x145，启动帧 0x88 由 launcher 自动发送）
+#   Lite CAN0 : DJI ID1=yaw, ID2=carriage(reversed), ID3=front_left, ID4=front_right
+#   Lite CAN1 : CAN IO 扩展板（V2 node_id=0，ID 0x400~0x40F）
+#     - PA0 (Pin 0) = 扳机 PWM 舵机（H7.1 信号 / H8(PO3).1 电源 / H9.1 地）
+#     - PA1 (Pin 1) = Filling 挡镖 PWM 舵机（H7.2 信号 / H8(PO3).2 电源 / H9.2 地）
+#     - H10.1 PB14 = 弹舱微动；H10.2=前左底、H10.3=前右底、H10.4=后左底、H10.5=后右底（上拉取反、带 /valid）
 #
-#   Lite 板 (RmcsBoardLite):
-#     CAN0 (0x200) : ID1=yaw, ID2=carriage(reversed), ID3=front_left, ID4=front_right
-#     UART0 RX/TX  : 4z 前左(front_left) / 前右(front_right) 底部微动（上拉、按下低电平有效）
-#     UART1 RX     : carriage 弹舱微动（上拉、按下低电平有效；UART1 TX 预留备用）
-#
-#   注意：双板接入同一上位机时，务必分别填写两块板的 USB 序列号 (board_serial_*)，
-#         imu_source 请选择刚性固连在底盘机架（不随 Yaw 旋转）的那块板子。
+#   改物理 CAN 口请改 launcher 中 CBoardBridge / LiteBoardBridge 顶部的 kXxxBus 常量。
+#   双板必须分别填写两块板 USB 序列号 (board_serial_*)；imu_source 选固连在底盘机架上的板子。
 # ─────────────────────────────────────────────────────────────────────────────
 hardware:
   ros__parameters:
@@ -53,8 +52,10 @@ hardware:
     imu_swap_axes: false
     imu_pitch_sign: 1.0
     imu_roll_sign: 1.0
-    trigger_servo_free_us: 1970.0  # 0.0 = 释放/发射脉宽 (us)
-    trigger_servo_lock_us: 2060.0  # 1.0 = 锁住脉宽 (us)
+    trigger_servo_free_us: 1970.0   # 扩展板 PA0 扳机舵机：0.0=触发释放脉宽 (us)，实测确认
+    trigger_servo_lock_us: 2060.0   # 扩展板 PA0 扳机舵机：1.0=扣上锁止脉宽 (us)，实测确认
+    filling_servo_block_us: 2000.0    # 扩展板 PA1 挡镖舵机：1.0=挡镖位脉宽 (us)，TODO 实测
+    filling_servo_release_us: 1500.0  # 扩展板 PA1 挡镖舵机：0.0=放平位脉宽 (us)，TODO 实测
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CarriageNewController
@@ -315,6 +316,32 @@ value_broadcaster:
       - /dart/chassis/back_right_motor/bottom_limit_observed
 
 # ─────────────────────────────────────────────────────────────────────────────
+# 装填薄控制器与动作组件参数
+#   FillingActionType 动作在 make_task 中使用；也可直接通过 /dart/manager/command 调试单步。
+# ─────────────────────────────────────────────────────────────────────────────
+filling_new_controller:
+  ros__parameters:
+    manual_velocity_sensitivity: 4.0
+    manual_torque_limit: 1.2
+    default_torque_limit: 1.2
+    stick_deadzone: 0.05
+    stall_velocity_threshold: 0.1
+    stall_torque_threshold: 0.2
+    stall_confirm_ticks: 100
+
+filling_action:
+  ros__parameters:
+    lk_up_speed: 2.0            # LK 上行速度大小（输出轴 rad/s，TODO 实测调）
+    lk_down_speed: 2.0          # LK 下行速度大小（rad/s）
+    lk_direction_sign: 1.0      # 若实测正速度不是物理向上，改为 -1.0（一次同时翻转上下）
+    lk_torque_limit: 1.2        # LK 速度模式下电流/力矩限幅 (N·m)
+    stall_velocity_threshold: 0.1
+    stall_torque_threshold: 0.2
+    stall_confirm_ticks: 100    # 堵转持续确认 100ms
+    stall_grace_ticks: 300      # 起步 300ms 内不判堵转
+    servo_settle_ticks: 100     # 舵机普通目标写入后的保持 tick（不做精密下放时序）
+
+# ─────────────────────────────────────────────────────────────────────────────
 # 新镖架上位机组件参数
 # ─────────────────────────────────────────────────────────────────────────────
 belt_action:
@@ -328,6 +355,7 @@ belt_action:
     belt_load_torque_limit: 6.0
     belt_unload_torque_limit: 2.0
     arrive_tolerance: 0.03
+    goto_settle_ticks: 30       # GOTO 左右都进入容差后需连续保持的 tick 数
 
 carriage_action:
   ros__parameters:
@@ -381,10 +409,18 @@ dart_agent:
     dart_5_carriage_staypoint: 0
     dart_6_carriage_staypoint: 0
     dart_7_carriage_staypoint: 0
-    belt_trigger_distance: 50.5
+    belt_trigger_distance: 50.5    # 已有发射位置数据：顶部软件零点到固定扳机/发射位的距离 rad（第 5 步目标角取 -abs 值）
+    # ── 以下为单发装填循环的实测参数（先给占位值，装机实测后只改 YAML 数值即可）──
+    belt_bottom_angle: -45.0       # TODO 实测：第 1 步 Belt 最底承接位置（相对软件零点目标角 rad，向下为负）
+    belt_above_lk_angle: -20.0     # TODO 实测：第 2 步 Belt 带镖越过 LK 装填区的目标角（相对软件零点 rad）
+    filling_enabled: true          # false 时跳过 LK 与挡镖舵机步骤（可用于无装填机构干跑 Belt）
+    filling_slide_delay_ticks: 800 # 挡镖舵机放平后等新镖自然滑入预装填位的延时 ms（滑入后无需卡精密下放时间）
+    trigger_lock_settle_ticks: 300 # 第 6 步扳机扣上后保持的稳定 ms
+    trigger_fire_settle_ticks: 500 # 第 8 步扳机触发后的击发窗口 ms（完成后 fire_count+1）
+    home_timeout_ticks: 60000      # 归零动作超时 ms（默认 60s）
+    action_timeout_ticks: 30000    # 普通机构动作超时 ms（默认 30s）
 
-dart_agent_remote_bridge:
-  ros__parameters:
-    # "match"（比赛流程） | "carriage_test"（弹舱闭环测试）
-    bridge_mode: "carriage_test"
-    carriage_test_auto_return_on_mid: true
+# DartAgentRemoteBridge 无必需参数；另外支持 ROS 台架命令入口：
+#   ros2 topic pub --once /dart/agent/command std_msgs/msg/String "{data: 'dart-cycle'}"
+# 可用命令：dart-init, dart-cycle, dart-launch-prepare, dart-fire, dart-lk-up, dart-lk-down,
+#           dart-filling-block, dart-filling-release, dart-belt-down, dart-belt-up, dart-carriage-home

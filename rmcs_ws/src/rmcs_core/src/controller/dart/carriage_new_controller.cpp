@@ -38,6 +38,7 @@ public:
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)) {
         register_input("/dart/carriage_motor/encoder_angle", encoder_angle_, false);
         register_input("/dart/micro_switch", micro_switch_, false);
+        register_input("/dart/micro_switch/valid", micro_switch_valid_, false);
         register_input("/dart/carriage_motor/cmd_velocity", cmd_velocity_, false);
         register_input("/dart/carriage_motor/cmd_target_encoder", cmd_target_encoder_, false);
 
@@ -57,6 +58,8 @@ public:
     void before_updating() override {
         bind_or(encoder_angle_, int64_t{0}, "/dart/carriage_motor/encoder_angle");
         bind_or(micro_switch_, false, "/dart/micro_switch");
+        if (!micro_switch_valid_.ready())
+            micro_switch_valid_.make_and_bind_directly(true);
         bind_or(cmd_velocity_, 0.0, "/dart/carriage_motor/cmd_velocity");
         bind_or(cmd_target_encoder_, int64_t{0}, "/dart/carriage_motor/cmd_target_encoder");
         manual_->bind_or_disable();
@@ -93,7 +96,7 @@ private:
         const double raw_vel = manual_velocity_sensitivity_ * manual_->value();
         if (raw_vel <= 0.0)
             return raw_vel;
-        if (*micro_switch_)
+        if (!*micro_switch_valid_ || *micro_switch_)
             return 0.0;
         const double abs_sens = std::abs(manual_velocity_sensitivity_);
         const double scale = abs_sens > 1e-6 ? std::min(1.0, manual_up_max_velocity_ / abs_sens) : 0.0;
@@ -164,6 +167,7 @@ private:
     // 反馈、上位机目标输入与电机速度指令
     InputInterface<int64_t> encoder_angle_;
     InputInterface<bool> micro_switch_;
+    InputInterface<bool> micro_switch_valid_;
     InputInterface<double> cmd_velocity_;
     InputInterface<int64_t> cmd_target_encoder_;
     OutputInterface<double> control_velocity_;
