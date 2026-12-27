@@ -44,26 +44,23 @@ public:
         int encoder_zero_point = 0;
         bool reversed = false;
         bool multi_turn_angle_enabled = false;
+        bool velocity_only{false};
+
+        // true: 只注册 /control_velocity 与 /control_torque_limit，NaN 速度即发零电流保反馈帧
+        Config& set_velocity_only() { velocity_only = true; return *this; }
     };
 
     LkMotor(
         rmcs_executor::Component& status_component, rmcs_executor::Component& command_component,
-        const std::string& name_prefix) {
+        const std::string& name_prefix)
+        : name_prefix_(name_prefix)
+        , command_component_(&command_component) {
         status_component.register_output(name_prefix + "/angle", angle_output_, 0.0);
         status_component.register_output(name_prefix + "/raw_angle", raw_angle_output_, 0);
         status_component.register_output(name_prefix + "/velocity", velocity_output_, 0.0);
         status_component.register_output(name_prefix + "/torque", torque_output_, 0.0);
         status_component.register_output(name_prefix + "/temperature", temperature_output_, 0.0);
         status_component.register_output(name_prefix + "/max_torque", max_torque_output_, 0.0);
-
-        command_component.register_input( //
-            name_prefix + "/control_torque", control_torque_, false);
-        command_component.register_input( //
-            name_prefix + "/control_velocity", control_velocity_, false);
-        command_component.register_input( //
-            name_prefix + "/control_angle", control_angle_, false);
-        command_component.register_input( //
-            name_prefix + "/control_angle_shift", control_angle_shift_, false);
     }
 
     LkMotor(
@@ -74,6 +71,25 @@ public:
     }
 
     void configure(const Config& config) {
+        if (!command_inputs_registered_) {
+            command_inputs_registered_ = true;
+            velocity_only_ = config.velocity_only;
+            if (velocity_only_) {
+                command_component_->register_input(
+                    name_prefix_ + "/control_velocity", control_velocity_, false);
+                command_component_->register_input(
+                    name_prefix_ + "/control_torque_limit", control_torque_limit_, false);
+            } else {
+                command_component_->register_input(
+                    name_prefix_ + "/control_torque", control_torque_, false);
+                command_component_->register_input(
+                    name_prefix_ + "/control_velocity", control_velocity_, false);
+                command_component_->register_input(
+                    name_prefix_ + "/control_angle", control_angle_, false);
+                command_component_->register_input(
+                    name_prefix_ + "/control_angle_shift", control_angle_shift_, false);
+            }
+        }
         multi_turn_encoder_count_ = 0;
         last_raw_angle_ = 0;
 
@@ -410,6 +426,13 @@ public:
     }
 
     CanPacket8 generate_command() {
+        if (velocity_only_) {
+            const double vel = control_velocity();
+            if (!std::isfinite(vel))
+                return generate_disable_command();
+            return generate_velocity_command(vel, control_torque_limit());
+        }
+
         if (first_generate_auto_command_) [[unlikely]] {
             first_generate_auto_command_ = false;
 
@@ -430,6 +453,12 @@ public:
         if (!std::isnan(control_velocity()))
             return generate_velocity_command(control_velocity(), control_torque());
         return generate_torque_command(control_torque());
+    }
+
+    double control_torque_limit() const {
+        if (control_torque_limit_.ready())
+            return std::abs(*control_torque_limit_);
+        return kNan;
     }
 
     double control_torque() const {
@@ -554,8 +583,14 @@ private:
     rmcs_executor::Component::OutputInterface<double> temperature_output_;
     rmcs_executor::Component::OutputInterface<double> max_torque_output_;
 
+    std::string name_prefix_;
+    rmcs_executor::Component* command_component_{nullptr};
+    bool velocity_only_{false};
+    bool command_inputs_registered_{false};
+
     rmcs_executor::Component::InputInterface<double> control_torque_;
     rmcs_executor::Component::InputInterface<double> control_velocity_;
+    rmcs_executor::Component::InputInterface<double> control_torque_limit_;
     rmcs_executor::Component::InputInterface<double> control_angle_;
     rmcs_executor::Component::InputInterface<double> control_angle_shift_;
 

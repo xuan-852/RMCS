@@ -28,6 +28,10 @@ rmcs_executor:
       - rmcs_dart_guidance::v2::FillingActionComponent -> filling_action
       - rmcs_dart_guidance::v2::DartAgent -> dart_agent
       - rmcs_dart_guidance::v2::DartAgentRemoteBridge -> dart_agent_remote_bridge
+      # 台架不接遥控、要用 ROS 命令测试任务时（二选一，切勿同时加载）：
+      #   1) 注释掉上面 DartAgentRemoteBridge 那一行
+      #   2) 取消下面 BenchCommandBridge 的注释（YAML 是软链接，改完无需编译，重启 launch 即可）
+      # - rmcs_dart_guidance::v2::BenchCommandBridge -> bench_command_bridge
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DartDualLauncher（C 板 + Lite 板 双板 + CAN IO 扩展板固定接线）
@@ -52,8 +56,12 @@ hardware:
     imu_swap_axes: false
     imu_pitch_sign: 1.0
     imu_roll_sign: 1.0
-    trigger_servo_free_us: 1970.0   # 扩展板 PA0 扳机舵机：0.0=触发释放脉宽 (us)，实测确认
-    trigger_servo_lock_us: 2060.0   # 扩展板 PA0 扳机舵机：1.0=扣上锁止脉宽 (us)，实测确认
+    trigger_servo_free_us: 1940.0   # 扳机舵机：0.0=触发释放脉宽 (us)，沿用 Pro 标定值 1940/2058
+    trigger_servo_lock_us: 2058.0   # 扳机舵机：1.0=扣上锁止脉宽 (us)
+    # ── 台架开关（默认正式双板行为；详细说明见 dart_cboard_bench.yaml）──
+    enable_io_board: true           # false=不初始化/收发扩展板（须配合 trigger_pwm_from_cboard: true）
+    enable_lk: true                 # false=C 板 CAN2 不发 LK 启动与控制帧
+    trigger_pwm_from_cboard: false  # true=扳机改由 C 板原生 PWM3 直出 50Hz PWM，不再占用扩展板 PA0
     filling_servo_block_us: 2000.0    # 扩展板 PA1 挡镖舵机：1.0=挡镖位脉宽 (us)，TODO 实测
     filling_servo_release_us: 1500.0  # 扩展板 PA1 挡镖舵机：0.0=放平位脉宽 (us)，TODO 实测
 
@@ -285,6 +293,14 @@ value_broadcaster:
       - /dart/carriage_motor/angle
       - /dart/carriage_motor/encoder_angle
       - /dart/carriage_motor/torque
+      # LK 装填电机与挡镖舵机（均为 double）
+      - /dart/filling_lift/left_motor/angle
+      - /dart/filling_lift/right_motor/angle
+      - /dart/filling_lift/left_motor/velocity
+      - /dart/filling_lift/right_motor/velocity
+      - /dart/filling_lift/left_motor/torque
+      - /dart/filling_lift/right_motor/torque
+      - /dart/filling_servo/value
       # Yaw 轴
       - /dart/yaw_motor/angle
       - /dart/yaw_motor/control_angle
@@ -323,18 +339,14 @@ filling_new_controller:
   ros__parameters:
     manual_velocity_sensitivity: 4.0
     manual_torque_limit: 1.2
-    default_torque_limit: 1.2
+    lift_torque_limit: 1.2      # LK 自动模式力矩/电流限幅 N·m
     stick_deadzone: 0.05
-    stall_velocity_threshold: 0.1
-    stall_torque_threshold: 0.2
-    stall_confirm_ticks: 100
 
 filling_action:
   ros__parameters:
     lk_up_speed: 2.0            # LK 上行速度大小（输出轴 rad/s，TODO 实测调）
     lk_down_speed: 2.0          # LK 下行速度大小（rad/s）
     lk_direction_sign: 1.0      # 若实测正速度不是物理向上，改为 -1.0（一次同时翻转上下）
-    lk_torque_limit: 1.2        # LK 速度模式下电流/力矩限幅 (N·m)
     stall_velocity_threshold: 0.1
     stall_torque_threshold: 0.2
     stall_confirm_ticks: 100    # 堵转持续确认 100ms
@@ -401,17 +413,9 @@ chassis_action:
 dart_agent:
   ros__parameters:
     dart_count: 4
-    dart_0_carriage_staypoint: 0
-    dart_1_carriage_staypoint: 0
-    dart_2_carriage_staypoint: 0
-    dart_3_carriage_staypoint: 0
-    dart_4_carriage_staypoint: 0
-    dart_5_carriage_staypoint: 0
-    dart_6_carriage_staypoint: 0
-    dart_7_carriage_staypoint: 0
     belt_trigger_distance: 50.5    # 已有发射位置数据：顶部软件零点到固定扳机/发射位的距离 rad（第 5 步目标角取 -abs 值）
     # ── 以下为单发装填循环的实测参数（先给占位值，装机实测后只改 YAML 数值即可）──
-    belt_bottom_angle: -45.0       # TODO 实测：第 1 步 Belt 最底承接位置（相对软件零点目标角 rad，向下为负）
+    belt_bottom_angle: -56.0       # TODO 实测：第 1 步 Belt 最底承接位置（相对软件零点 rad，应比 -belt_trigger_distance 更低）
     belt_above_lk_angle: -20.0     # TODO 实测：第 2 步 Belt 带镖越过 LK 装填区的目标角（相对软件零点 rad）
     filling_enabled: true          # false 时跳过 LK 与挡镖舵机步骤（可用于无装填机构干跑 Belt）
     filling_slide_delay_ticks: 800 # 挡镖舵机放平后等新镖自然滑入预装填位的延时 ms（滑入后无需卡精密下放时间）
@@ -420,7 +424,9 @@ dart_agent:
     home_timeout_ticks: 60000      # 归零动作超时 ms（默认 60s）
     action_timeout_ticks: 30000    # 普通机构动作超时 ms（默认 30s）
 
-# DartAgentRemoteBridge 无必需参数；另外支持 ROS 台架命令入口：
-#   ros2 topic pub --once /dart/agent/command std_msgs/msg/String "{data: 'dart-cycle'}"
+# 台架用 ROS 发命令测任务的方法（默认关闭）：
+#   1) 在上方 rmcs_executor.components 里用 BenchCommandBridge 替换 DartAgentRemoteBridge（二选一）
+#   2) 重启 launch 后执行：
+#        ros2 topic pub --once /dart/agent/command std_msgs/msg/String "{data: 'dart-cycle'}"
 # 可用命令：dart-init, dart-cycle, dart-launch-prepare, dart-fire, dart-lk-up, dart-lk-down,
 #           dart-filling-block, dart-filling-release, dart-belt-down, dart-belt-up, dart-carriage-home

@@ -1,0 +1,157 @@
+# ═════════════════════════════════════════════════════════════════════════════
+# 机械台架测试配置：双板都插（C 板 + Lite 板），只手控 Belt + 扳机舵机
+#   - 扳机 PWM 由 C 板原生 PWM3 直出（50Hz），不接 CAN IO 扩展板
+#   - 舵机电源用外部独立 6.4V 电池；电池负极必须同时接舵机地线和 C 板 GND（共地）
+#     严禁把 6.4V 正极接到 C 板的 5V / 3.3V 电源脚
+#   - LK、4z/弹舱微动、yaw/弹舱/4z 电机均不接；未挂控制器的电机收到零电流
+#
+# 物理接线：
+#   C 板 CAN1 (0x200) : 电调 ID2 = belt_left，电调 ID3 = belt_right（代码 reversed）
+#   C 板 PWM3         : 扳机舵机信号线；排针 GND / C 板 GND 接外部电池负极（共地）
+#   C 板 DBus         : DR16 遥控接收机（dr16_source: c_board）
+#   USB               : C 板 (a11c:d401) 与 Lite 板 (a11c:a801) 都插到工控机
+#
+# 手控操作（遥控使能、非双 DOWN 急停）：
+#   - 左 UP + 右 MIDDLE：左摇杆 Y 控 Belt 速度（同 Pro 板手控参数 -15.0 / 6.0 N·m）
+#   - 扳机拨轮（wheel_always_active: true，任意非急停使能档均可）：拨轮往最右拨过 0.75
+#     再松开（回到 0.45 以下），扳机在 锁止(1.0, 2058us) ⇄ 释放(0.0, 1940us) 之间切换一次。
+#     上电/进使能初始为 1.0 锁止；断控或双 DOWN 急停强制回锁止 1.0 且 Belt 零电流。
+#
+# 启动（先 build-rmcs --packages-select rmcs_core rmcs_bringup）：
+#   source ~/env_setup.bash
+#   ros2 launch rmcs_bringup rmcs.launch.py robot:=dart_cboard_bench
+# 改脉宽：直接改下方 hardware 的 trigger_servo_free_us / lock_us（单位 us，范围 500~2500），
+#   重启 launch 生效。若实测锁止/释放方向反了，把两个数值对调即可。
+# ═════════════════════════════════════════════════════════════════════════════
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DartDualLauncher -> hardware
+      - rmcs_core::controller::planner::TrapezoidPlanner -> belt_left_planner
+      - rmcs_core::controller::planner::TrapezoidPlanner -> belt_right_planner
+      - rmcs_core::controller::dart::ManualDispatcher -> manual_dispatcher
+      - rmcs_core::controller::dart::BeltNewController -> belt_new_controller
+      - rmcs_core::controller::dart::TriggerNewController -> trigger_new_controller
+      - rmcs_core::controller::pid::PidController -> belt_left_velocity_pid
+      - rmcs_core::controller::pid::PidController -> belt_right_velocity_pid
+      - rmcs_dart_guidance::v2::BeltActionComponent -> belt_action
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+hardware:
+  ros__parameters:
+    board_serial_c_board: ""       # 只插一块 C 板 + 一块 Lite 时可留空；多块同型号时再填序列号
+    board_serial_lite_board: ""
+    dr16_source: "c_board"
+    imu_source: "lite_board"
+
+    # 台架开关（DartDualLauncher）
+    enable_io_board: false         # 不接 CAN IO 扩展板，不初始化/不发扩展板帧
+    enable_lk: false               # 不接 LK，C 板 CAN2 不发 LK 启动/控制帧
+    trigger_pwm_from_cboard: true  # 扳机改由 C 板原生 PWM3 输出（50Hz）
+
+    # 扳机舵机标定脉宽（沿用 Pro 板 dart_new_launcher.yaml 标定值，可直接改这里）
+    trigger_servo_free_us: 1940.0  # value=0.0 释放/发射脉宽 (us)
+    trigger_servo_lock_us: 2058.0  # value=1.0 扣上锁止脉宽 (us)，也是上电与急停安全脉宽
+
+trigger_new_controller:
+  ros__parameters:
+    wheel_always_active: true      # 台架方便调试：任意非急停使能档都可用拨轮切扳机
+    wheel_invert: false            # 若往最右拨不触发切换，改为 true
+    wheel_trigger_threshold: 0.75
+    wheel_release_threshold: 0.45
+    initial_value: 1.0             # 使能初始 1.0=锁止（安全起步；想初始释放改 0.0）
+    safe_lock_value: 1.0           # 断控/双下急停回 1.0 锁止
+
+belt_new_controller:
+  ros__parameters:
+    sync_mode: same
+    debug_torque_limit: 2.0
+    manual_velocity_sensitivity: -15.0
+    manual_torque_limit: 6.0
+    sync_gain: 0.0
+    sync_correction_max: 5.0
+    sync_err_limit: 2.0
+    sync_err_fault_ticks: 1000
+    stall_velocity_threshold: 0.05
+    stall_torque_ratio: 0.8
+    stall_min_torque: 0.3
+    stall_confirm_ticks: 50
+
+belt_left_planner:
+  ros__parameters:
+    measurement: /dart/belt/left_motor/angle
+    setpoint: /dart/belt/left_motor/target_angle
+    passthrough: /dart/belt/left_motor/direct_velocity
+    velocity_limit: /dart/belt/left_motor/velocity_limit
+    control: /dart/belt/left_motor/cmd_velocity
+    max_velocity: 10.0
+    max_acceleration: 20.0
+    pos_kp: 3.0
+    pos_ki: 5.0
+    pos_i_max: 5.0
+    pos_i_window: 1.5
+
+belt_right_planner:
+  ros__parameters:
+    measurement: /dart/belt/right_motor/angle
+    setpoint: /dart/belt/right_motor/target_angle
+    passthrough: /dart/belt/right_motor/direct_velocity
+    velocity_limit: /dart/belt/right_motor/velocity_limit
+    control: /dart/belt/right_motor/cmd_velocity
+    max_velocity: 10.0
+    max_acceleration: 20.0
+    pos_kp: 3.0
+    pos_ki: 5.0
+    pos_i_max: 5.0
+    pos_i_window: 1.5
+
+belt_left_velocity_pid:
+  ros__parameters:
+    measurement: /dart/belt/left_motor/velocity
+    setpoint: /dart/belt/left_motor/control_velocity
+    control: /dart/belt/left_motor/control_torque
+    output_abs_limit: /dart/belt/left_motor/control_torque_limit
+    kp: 1.0
+    ki: 0.0
+    kd: 0.0
+
+belt_right_velocity_pid:
+  ros__parameters:
+    measurement: /dart/belt/right_motor/velocity
+    setpoint: /dart/belt/right_motor/control_velocity
+    control: /dart/belt/right_motor/control_torque
+    output_abs_limit: /dart/belt/right_motor/control_torque_limit
+    kp: 1.2
+    ki: 0.0
+    kd: 0.0
+
+belt_action:
+  ros__parameters:
+    belt_home_velocity: 10.0
+    belt_approach_distance: 13.0
+    belt_approach_velocity: 3.0
+    belt_down_velocity: 10.0
+    belt_up_velocity: 10.0
+    homing_torque_limit: 3.0
+    belt_load_torque_limit: 6.0
+    belt_unload_torque_limit: 2.0
+    arrive_tolerance: 0.03
+
+value_broadcaster:
+  ros__parameters:
+    forward_list:
+      - /dart/belt/left_motor/angle
+      - /dart/belt/right_motor/angle
+      - /dart/belt/left_motor/velocity
+      - /dart/belt/right_motor/velocity
+      - /dart/belt/left_motor/torque
+      - /dart/belt/right_motor/torque
+      - /dart/belt/left_motor/control_velocity
+      - /dart/belt/right_motor/control_velocity
+      - /dart/belt/left_motor/control_torque
+      - /dart/belt/right_motor/control_torque
+      - /dart/belt/left_motor/control_torque_limit
+      - /dart/belt/right_motor/control_torque_limit
+      - /dart/trigger_servo/value

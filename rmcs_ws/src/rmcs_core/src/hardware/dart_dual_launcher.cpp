@@ -5,16 +5,19 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include "hardware/device/bmi088.hpp"
 #include "hardware/device/can_io_board.hpp"
+#include "hardware/device/can_io_pwm_servo.hpp"
 #include "hardware/device/can_packet.hpp"
 #include "hardware/device/dji_motor.hpp"
 #include "hardware/device/dr16.hpp"
 #include "hardware/device/lk_motor.hpp"
+#include "hardware/device/pwm_servo.hpp"
 #include "hardware/device/remote_control.hpp"
 
 #include <librmcs/board/c_board.hpp>
@@ -60,6 +63,13 @@ namespace rmcs_core::hardware {
 //        微动顺序如需调整，改 LauncherDevices::kSwitchPins / kSwitchNames 两处固定数组即可。
 //   5) DR16 与 IMU 来源仍由 dr16_source / imu_source 参数选择（dr16 默认 c_board，imu 默认 lite_board）。
 //      扩展板与两颗 LK 均独占独立 CAN 总线，彼此与 DJI 电机 CAN 总线隔离。
+//
+// 台架开关（默认均为正式双板行为，仅改 YAML 重启即可切换）：
+//   - trigger_pwm_from_cboard: true 时扳机舵机改由 C 板原生 PWM3 直出（PWMServo 50Hz），
+//     不再占用扩展板 PA0；false 时保持扩展板 PA0。
+//   - enable_io_board: false 时不创建扩展板对象（不发握手/PWM 帧，不读扩展板微动与挡镖舵机）。
+//     若 enable_io_board=false 且 trigger_pwm_from_cboard=false 会直接报错拒绝启动（防呆）。
+//   - enable_lk: false 时 C 板 CAN2 不发 LK 启动帧与控制帧（未接 LK 时避免空总线 ACK 错误）。
 // ═════════════════════════════════════════════════════════════════════════════
 class DartDualLauncher
     : public rmcs_executor::Component
@@ -78,9 +88,13 @@ public:
         RCLCPP_INFO(
             get_logger(),
             "[DartDualLauncher] ready (c_board=\"%s\", lite_board=\"%s\", dr16=%s, imu=%s | "
-            "IoBoard on Lite CAN1: servo PA0/PA1, switches H10.1~5 | LK MG4005 on C CAN2: 0x141/0x145)",
+            "io_board=%d, trigger_pwm=%s, lk=%d | free/lock=%.0f/%.0fus)",
             config_.board_serial_c_board.c_str(), config_.board_serial_lite_board.c_str(),
-            source_name(config_.dr16_source), source_name(config_.imu_source));
+            source_name(config_.dr16_source), source_name(config_.imu_source),
+            static_cast<int>(config_.enable_io_board),
+            config_.trigger_pwm_from_cboard ? "C_PWM3" : "IO_PA0",
+            static_cast<int>(config_.enable_lk),
+            config_.servo_free_us, config_.servo_lock_us);
     }
 
     DartDualLauncher(const DartDualLauncher&) = delete;
@@ -92,6 +106,8 @@ public:
         lite_board_.reset();
         c_board_.reset();
     }
+
+    void before_updating() override { devices_.bind_command_inputs(); }
 
     void update() override { devices_.update(); }
 
@@ -119,10 +135,13 @@ private:
         bool imu_swap_axes{false};
         double imu_pitch_sign{1.0};
         double imu_roll_sign{1.0};
-        double servo_free_ms{1.97};
-        double servo_lock_ms{2.06};
-        double filling_block_ms{2.0};
-        double filling_release_ms{1.5};
+        double servo_free_us{1940.0};
+        double servo_lock_us{2058.0};
+        double filling_block_us{2000.0};
+        double filling_release_us{1500.0};
+        bool enable_io_board{true};
+        bool enable_lk{true};
+        bool trigger_pwm_from_cboard{false};
     };
 
     class CommandComponent : public rmcs_executor::Component {
@@ -130,7 +149,6 @@ private:
         explicit CommandComponent(DartDualLauncher& owner)
             : owner_(owner) {}
 
-        void before_updating() override { owner_.command_before_updating(); }
         void update() override { owner_.command_update(); }
 
     private:
@@ -181,8 +199,7 @@ private:
                   device::LkMotor{launcher, command, "/dart/filling_lift/left_motor"},
                   device::LkMotor{launcher, command, "/dart/filling_lift/right_motor"},
               }
-            , remote_control_(launcher)
-            , io_board_(launcher, command, "/dart/io", make_io_config()) {
+            , remote_control_(launcher) {
 
             launcher.register_output("/dart/micro_switch/observed", micro_switch_observed_, 0.0);
             for (std::size_t i = 0; i < kChassisAxisCount; ++i) {
@@ -200,71 +217,63 @@ private:
             launcher.register_output("/dart/remote/valid", remote_valid_, 0.0);
             launcher.register_output("/dart/carriage_motor/applied_torque", applied_torque_, 0.0);
 
-            command.register_input("/dart/trigger_servo/value", trigger_servo_value_, false);
-            command.register_input("/dart/filling_servo/value", filling_servo_value_, false);
-
             configure_motors();
-            configure_io_board(launcher);
+            configure_io_board(launcher, command);
             remote_control_.register_dr16(&dr16_);
         }
 
         static IoBoard::Config make_io_config() {
             IoBoard::Config cfg;
-            cfg.node_id = 0;
-            cfg.heartbeat_period_ms = 10;
-            cfg.control_period_ms = 10;
-            cfg.ack_timeout_ms = 50;
-            cfg.online_timeout_ms = 300;
-            cfg.feedback_timeout_ms = 300;
-            cfg.arm_after_commit = true;
+            cfg.node_id = 0;              // 扩展板默认节点 0，CAN ID 0x400~0x40F
+            cfg.heartbeat_period_ms = 10; // 系统心跳 10ms
+            cfg.control_period_ms = 10;   // PWM 控制帧 10ms 刷新一次（持续续期）
+            cfg.arm_after_commit = true;  // 配置完成后自动 ARM（首帧 PWM 为预装的安全脉宽）
             return cfg;
         }
 
-        void configure_io_board(rclcpp::Node& node) {
-            (void)node;
-            if (!io_board_.set_timer_frequency(IoBoard::Timer::kTim2, 50))
-                throw std::runtime_error("Failed to configure IoBoard TIM2 50Hz");
-
-            const IoBoard::PwmConfig servo_pwm{
-                .unit = IoBoard::PwmUnit::kMicrosecond,
-                .inverted = false,
-                .min_limit = 500,
-                .max_limit = 2500,
-            };
-            // 不带命名输入口注册 PWM，由硬件命令阶段直接 pwm_write，零延迟且不占用黑板端口
-            if (!io_board_.request_pwm(kTriggerServoPin, servo_pwm)
-                || !io_board_.request_pwm(kFillingServoPin, servo_pwm))
-                throw std::runtime_error("Failed to configure IoBoard servo PWM pins");
-
-            const IoBoard::InputConfig sw_cfg{
-                .pull = librmcs::data::GpioPull::kUp,
-                .invert = true,
-                .rising_edge = true,
-                .falling_edge = true,
-                .capture_timestamp = false,
-                .immediate = false,
-                .debounce_ms = 3,
-                .period_ms = 10,
-            };
-            for (std::size_t i = 0; i < kSwitchPins.size(); ++i) {
-                if (!io_board_.request_digital_input(kSwitchPins[i], sw_cfg, kSwitchPorts[i]))
-                    throw std::runtime_error(std::string{"Failed to configure switch pin "} + kSwitchPorts[i]);
+        void configure_io_board(DartDualLauncher& launcher, rmcs_executor::Component& command) {
+            // C 板直出扳机 PWM（PWMServo 周期 20ms=50Hz，内部单位 ms）
+            if (config_.trigger_pwm_from_cboard) {
+                const double free_ms = std::clamp(config_.servo_free_us, 500.0, 2500.0) / 1000.0;
+                const double lock_ms = std::clamp(config_.servo_lock_us, 500.0, 2500.0) / 1000.0;
+                cboard_trigger_servo_.emplace(
+                    command, "/dart/trigger_servo", 20.0, free_ms, lock_ms, /*required=*/false);
+            } else if (!config_.enable_io_board) {
+                throw std::invalid_argument(
+                    "enable_io_board=false requires trigger_pwm_from_cboard=true "
+                    "(otherwise trigger servo has no PWM output)");
             }
 
-            // 上电未使能前先预装安全脉宽（锁扳机 + 挡镖），首次 ARM 即输出安全值
-            io_board_.pwm_write(kTriggerServoPin, pulse_us_from_ms(config_.servo_lock_ms));
-            io_board_.pwm_write(kFillingServoPin, pulse_us_from_ms(config_.filling_block_ms));
-        }
+            if (!config_.enable_io_board)
+                return;
 
-        static std::uint16_t pulse_us_from_ms(double ms) {
-            return static_cast<std::uint16_t>(std::lround(std::clamp(ms, 0.5, 2.5) * 1000.0));
-        }
+            io_board_.emplace(launcher, command, "/dart/io", make_io_config());
+            if (!io_board_->set_timer_frequency(IoBoard::Timer::kTim2, 50))
+                throw std::runtime_error("Failed to set IoBoard TIM2 frequency to 50Hz");
 
-        void bind_optional_command_inputs() {
-            if (!trigger_servo_value_.ready())
-                trigger_servo_value_.make_and_bind_directly(1.0);
-            if (!filling_servo_value_.ready())
-                filling_servo_value_.make_and_bind_directly(1.0);
+            // 扳机舵机（扩展板方案时）：value=0 释放、value=1 锁止（默认安全值 1.0）
+            if (!config_.trigger_pwm_from_cboard) {
+                trigger_servo_.emplace(
+                    *io_board_, command, kTriggerServoPin, "/dart/trigger_servo",
+                    config_.servo_free_us, config_.servo_lock_us, 1.0);
+            }
+            // 挡镖舵机：value=0 放平、value=1 挡镖（默认安全值 1.0）
+            filling_servo_.emplace(
+                *io_board_, command, kFillingServoPin, "/dart/filling_servo",
+                config_.filling_release_us, config_.filling_block_us, 1.0);
+
+            IoBoard::InputConfig sw_cfg{};
+            sw_cfg.pull = librmcs::data::GpioPull::kUp;
+            sw_cfg.invert = true;
+            sw_cfg.rising_edge = true;
+            sw_cfg.falling_edge = true;
+            sw_cfg.debounce_ms = 3;
+            sw_cfg.period_ms = 10;
+            for (std::size_t i = 0; i < kSwitchPins.size(); ++i) {
+                if (!io_board_->request_digital_input(kSwitchPins[i], sw_cfg, kSwitchPorts[i]))
+                    throw std::runtime_error(
+                        std::string{"Failed to request switch: "} + kSwitchPorts[i]);
+            }
         }
 
         void update() {
@@ -285,20 +294,22 @@ private:
             for (auto& motor : filling_lift_motors_)
                 motor.update_status();
 
-            // 先刷新 CanIoBoard 输入与板级状态（内部会写注册的 /dart 开关与 /valid 端口）
-            io_board_.update_status(IoBoard::steady_now_ns());
+            if (io_board_) {
+                // 先刷新 CanIoBoard 输入与板级状态（内部会写注册的 /dart 开关与 /valid 端口）
+                io_board_->update_status(IoBoard::steady_now_ns());
 
-            *micro_switch_observed_ =
-                io_board_.digital_read_logic(kSwitchPins[0]) ? 1.0 : 0.0;
-            for (std::size_t i = 0; i < kChassisAxisCount; ++i)
-                *chassis_limit_observed_[i] =
-                    io_board_.digital_read_logic(kSwitchPins[i + 1]) ? 1.0 : 0.0;
+                *micro_switch_observed_ =
+                    io_board_->digital_read_logic(kSwitchPins[0]) ? 1.0 : 0.0;
+                for (std::size_t i = 0; i < kChassisAxisCount; ++i)
+                    *chassis_limit_observed_[i] =
+                        io_board_->digital_read_logic(kSwitchPins[i + 1]) ? 1.0 : 0.0;
 
-            // 断线重连后扩展板默认停在只读 READY：仅在遥控已使能且非双下急停时自动重新 ARM；
-            // 重新 ARM 前业务/默认目标已是锁扳机、挡镖安全脉宽。
-            if (io_board_.needs_rearm() && !motor_disabled_
-                && io_board_.sync_state() == IoBoard::SyncState::kReady) {
-                io_board_.set_arm_enabled(true);
+                // 断线重连后扩展板默认停在只读 READY：仅在遥控已使能且非双下急停时自动重新 ARM；
+                // 重新 ARM 前业务/默认目标已是锁扳机、挡镖安全脉宽。
+                if (io_board_->needs_rearm() && !motor_disabled_
+                    && io_board_->sync_state() == IoBoard::SyncState::kReady) {
+                    io_board_->set_arm_enabled(true);
+                }
             }
 
             *remote_switch_left_ = static_cast<double>(dr16_.switch_left());
@@ -306,29 +317,32 @@ private:
             *remote_valid_ = dr16_.valid() ? 1.0 : 0.0;
         }
 
-        void before_command_transmit() {
+        void update_command() {
             *applied_torque_ = carriage_motor_.control_torque();
+            if (trigger_servo_)
+                trigger_servo_->update(motor_disabled_);
+            if (filling_servo_)
+                filling_servo_->update(motor_disabled_);
+        }
 
-            const double trig_val =
-                (trigger_servo_value_.ready() && std::isfinite(*trigger_servo_value_))
-                    ? std::clamp(*trigger_servo_value_, 0.0, 1.0)
-                    : 1.0;
-            const double trig_ms = motor_disabled_ ? config_.servo_lock_ms
-                                                   : config_.servo_free_ms
-                                                         + trig_val
-                                                               * (config_.servo_lock_ms
-                                                                  - config_.servo_free_ms);
-            io_board_.pwm_write(kTriggerServoPin, pulse_us_from_ms(trig_ms));
+        void bind_command_inputs() {
+            if (cboard_trigger_servo_)
+                cboard_trigger_servo_->bind_fallback(1.0);
+        }
 
-            const double fill_val =
-                (filling_servo_value_.ready() && std::isfinite(*filling_servo_value_))
-                    ? std::clamp(*filling_servo_value_, 0.0, 1.0)
-                    : 1.0;
-            const double fill_ms =
-                motor_disabled_ ? config_.filling_block_ms
-                                : config_.filling_release_ms
-                                      + fill_val * (config_.filling_block_ms - config_.filling_release_ms);
-            io_board_.pwm_write(kFillingServoPin, pulse_us_from_ms(fill_ms));
+        // 仅在 trigger_pwm_from_cboard=true 时调用：0.0 释放脉宽、1.0 锁止脉宽；失能强制锁止
+        std::uint16_t cboard_trigger_duty(bool force_safe = false) const {
+            if (!cboard_trigger_servo_)
+                return 0;
+            if (force_safe || motor_disabled_ || !cboard_trigger_servo_->ready())
+                return cboard_trigger_servo_->generate_duty_cycle(1.0); // 1.0 = 锁止脉宽
+            return cboard_trigger_servo_->generate_duty_cycle();
+        }
+
+        device::CanPacket8 lk_command(std::size_t index) {
+            if (motor_disabled_ || !config_.enable_lk)
+                return device::LkMotor::generate_disable_command();
+            return filling_lift_motors_[index].generate_command();
         }
 
         [[nodiscard]] device::CanPacket8::Quarter
@@ -350,7 +364,10 @@ private:
         device::Dr16 dr16_;
         device::RemoteControl remote_control_;
 
-        IoBoard io_board_;
+        std::optional<IoBoard> io_board_;
+        std::optional<device::CanIoPwmServo> trigger_servo_;      // 扩展板 PA0 扳机（二选一）
+        std::optional<device::PWMServo> cboard_trigger_servo_;    // C 板 PWM3 扳机（二选一）
+        std::optional<device::CanIoPwmServo> filling_servo_;
 
         OutputInterface<double> micro_switch_observed_;
         std::array<OutputInterface<double>, kChassisAxisCount> chassis_limit_observed_;
@@ -363,8 +380,6 @@ private:
         OutputInterface<double> remote_valid_;
         OutputInterface<double> applied_torque_;
 
-        InputInterface<double> trigger_servo_value_;
-        InputInterface<double> filling_servo_value_;
 
         bool motor_disabled_{true};
 
@@ -412,9 +427,11 @@ private:
             filling_lift_motors_[0].configure(
                 device::LkMotor::Config{device::LkMotor::Type::kMG4005Ei10}
                     .set_reversed()
+                    .set_velocity_only()
                     .enable_multi_turn_angle());
             filling_lift_motors_[1].configure(
                 device::LkMotor::Config{device::LkMotor::Type::kMG4005Ei10}
+                    .set_velocity_only()
                     .enable_multi_turn_angle());
         }
 
@@ -465,6 +482,7 @@ private:
     struct CBoardBridge final : librmcs::board::CBoard::Callback {
         static constexpr const auto& kMotorBus = Spec::kCans.kCan1;
         static constexpr const auto& kLkBus = Spec::kCans.kCan2;
+        static constexpr const auto& kTriggerPwmGpio = Spec::kGpios.kPwm3;
         static constexpr std::uint32_t kLkLeftCanId = 0x141;
         static constexpr std::uint32_t kLkRightCanId = 0x145;
 
@@ -472,8 +490,23 @@ private:
             : devices_(devices)
             , use_dr16_(config.dr16_source == BoardSource::kCBoard)
             , use_imu_(config.imu_source == BoardSource::kCBoard)
+            , enable_lk_(config.enable_lk)
+            , cboard_pwm_servo_(config.trigger_pwm_from_cboard)
             , board_(std::make_unique<librmcs::board::CBoard>(*this, config.board_serial_c_board)) {
-            send_lk_startup();
+            if (enable_lk_)
+                send_lk_startup();
+            if (cboard_pwm_servo_) {
+                auto init_tx = board_->start_transmit();
+                write_cboard_trigger_pwm(init_tx, true); // 上电首帧先预装安全锁止脉宽
+            }
+        }
+
+        template <typename Builder>
+        void write_cboard_trigger_pwm(Builder& builder, bool force_safe) {
+            builder.gpio_analog_write(
+                kTriggerPwmGpio,
+                librmcs::data::GpioAnalogDataView{
+                    .value = devices_.cboard_trigger_duty(force_safe)});
         }
 
         void send_lk_startup() {
@@ -484,7 +517,8 @@ private:
         }
 
         void transmit() {
-            if (++tick_ == 100 || tick_ == 200)
+            ++tick_;
+            if (enable_lk_ && (tick_ == 100 || tick_ == 200))
                 send_lk_startup(); // 上电窗口内补发两次启动帧，覆盖电机上电稍慢的时序
 
             auto builder = board_->start_transmit();
@@ -502,11 +536,16 @@ private:
                             .as_bytes(),
                 });
 
-            auto left_lk_cmd = devices_.filling_lift_motors_[0].generate_command();
-            auto right_lk_cmd = devices_.filling_lift_motors_[1].generate_command();
-            builder.can_transmit(kLkBus, {.can_id = kLkLeftCanId, .can_data = left_lk_cmd.as_bytes()});
-            builder.can_transmit(
-                kLkBus, {.can_id = kLkRightCanId, .can_data = right_lk_cmd.as_bytes()});
+            if (enable_lk_) {
+                auto left_lk_cmd = devices_.lk_command(0);
+                auto right_lk_cmd = devices_.lk_command(1);
+                builder.can_transmit(
+                    kLkBus, {.can_id = kLkLeftCanId, .can_data = left_lk_cmd.as_bytes()});
+                builder.can_transmit(
+                    kLkBus, {.can_id = kLkRightCanId, .can_data = right_lk_cmd.as_bytes()});
+            }
+            if (cboard_pwm_servo_)
+                write_cboard_trigger_pwm(builder, false);
         }
 
         void uart_receive_callback(const Spec::Uart& uart, const View::Uart& data) override {
@@ -547,6 +586,8 @@ private:
         LauncherDevices& devices_;
         bool use_dr16_;
         bool use_imu_;
+        bool enable_lk_;
+        bool cboard_pwm_servo_;
         std::unique_ptr<librmcs::board::CBoard> board_;
         std::uint64_t tick_{0};
     };
@@ -580,11 +621,13 @@ private:
                             .as_bytes(),
                 });
 
-            devices_.io_board_.step_tx(
-                device::CanIoBoard::steady_now_ns(),
-                [&](std::uint32_t can_id, std::span<const std::byte> bytes) {
-                    builder.can_transmit(kIoBoardBus, {.can_id = can_id, .can_data = bytes});
-                });
+            if (devices_.io_board_) {
+                devices_.io_board_->step_tx(
+                    device::CanIoBoard::steady_now_ns(),
+                    [&](std::uint32_t can_id, std::span<const std::byte> bytes) {
+                        builder.can_transmit(kIoBoardBus, {.can_id = can_id, .can_data = bytes});
+                    });
+            }
         }
 
         void uart_receive_callback(const Spec::Uart& uart, const View::Uart& data) override {
@@ -607,7 +650,8 @@ private:
                 return;
 
             if (can == kIoBoardBus) {
-                devices_.io_board_.store_status(data.can_id, data.can_data);
+                if (devices_.io_board_)
+                    devices_.io_board_->store_status(data.can_id, data.can_data);
                 return;
             }
             if (can == kMotorBus) {
@@ -643,18 +687,22 @@ private:
         get_parameter_or("imu_pitch_sign", config.imu_pitch_sign, 1.0);
         get_parameter_or("imu_roll_sign", config.imu_roll_sign, 1.0);
 
-        double free_us = 1970.0;
-        double lock_us = 2060.0;
+        get_parameter_or("enable_io_board", config.enable_io_board, true);
+        get_parameter_or("enable_lk", config.enable_lk, true);
+        get_parameter_or("trigger_pwm_from_cboard", config.trigger_pwm_from_cboard, false);
+
+        double free_us = 1940.0;
+        double lock_us = 2058.0;
         double block_us = 2000.0;
         double release_us = 1500.0;
-        get_parameter_or("trigger_servo_free_us", free_us, 1970.0);
-        get_parameter_or("trigger_servo_lock_us", lock_us, 2060.0);
+        get_parameter_or("trigger_servo_free_us", free_us, 1940.0);
+        get_parameter_or("trigger_servo_lock_us", lock_us, 2058.0);
         get_parameter_or("filling_servo_block_us", block_us, 2000.0);
         get_parameter_or("filling_servo_release_us", release_us, 1500.0);
-        config.servo_free_ms = std::clamp(free_us, 500.0, 2500.0) / 1000.0;
-        config.servo_lock_ms = std::clamp(lock_us, 500.0, 2500.0) / 1000.0;
-        config.filling_block_ms = std::clamp(block_us, 500.0, 2500.0) / 1000.0;
-        config.filling_release_ms = std::clamp(release_us, 500.0, 2500.0) / 1000.0;
+        config.servo_free_us = std::clamp(free_us, 500.0, 2500.0);
+        config.servo_lock_us = std::clamp(lock_us, 500.0, 2500.0);
+        config.filling_block_us = std::clamp(block_us, 500.0, 2500.0);
+        config.filling_release_us = std::clamp(release_us, 500.0, 2500.0);
         return config;
     }
 
@@ -675,10 +723,8 @@ private:
         return source == BoardSource::kCBoard ? "c_board" : "lite_board";
     }
 
-    void command_before_updating() { devices_.bind_optional_command_inputs(); }
-
     void command_update() {
-        devices_.before_command_transmit();
+        devices_.update_command();
         c_board_->transmit();
         lite_board_->transmit();
     }
