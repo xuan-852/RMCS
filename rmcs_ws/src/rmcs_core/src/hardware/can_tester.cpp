@@ -569,7 +569,7 @@ private:
                 .invert = true,
                 .rising_edge = true,
                 .falling_edge = true,
-                .capture_timestamp = true,
+                .capture_timestamp = false,
                 .debounce_ms = 3,
                 .period_ms = 10,
             };

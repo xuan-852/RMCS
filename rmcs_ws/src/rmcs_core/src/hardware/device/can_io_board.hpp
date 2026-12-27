@@ -88,10 +88,11 @@ public:
         bool invert = false;
         bool rising_edge = false;
         bool falling_edge = false;
+        // bit3 为固件保留的时间戳请求位：40B 事件始终带 1ms 粒度时间戳，默认保持 false。
         bool capture_timestamp = false;
         bool immediate = false;
         std::uint8_t debounce_ms = 3;
-        std::uint8_t period_ms = 10; // 0=关闭周期, 非零最小 5ms
+        std::uint8_t period_ms = 10; // 0=关闭周期上报，非零最小 5ms；40A 按组内非零周期最小值反馈
     };
 
     struct OutputConfig {
@@ -658,8 +659,9 @@ public:
         }
         if (valid) {
             di_snap_ = pending_di_;
+            const auto group_period = di_group_period();
             for (std::size_t i = 0; i < kPinCount; ++i) {
-                if (pin_modes_[i] != PinMode::kInput || expired(now_ns, di_time_, di_period_[i]))
+                if (pin_modes_[i] != PinMode::kInput || expired(now_ns, di_time_, group_period))
                     di_snap_.valid &= static_cast<std::uint16_t>(~(1U << i));
             }
         }
@@ -677,7 +679,8 @@ public:
             }
         }
         for (std::size_t ch = 0; ch < kAdcCount; ++ch) {
-            if (adc_period_[ch] && expired(now_ns, adc_time_[ch / 3], adc_period_[ch]))
+            if (adc_period_[ch]
+                && expired(now_ns, adc_time_[ch / 3], adc_group_period(ch / 3)))
                 adc_values_[ch].store(0xffff, std::memory_order_relaxed);
         }
 
@@ -732,7 +735,9 @@ public:
         const bool due = now_ns - last_hb_ns_ >= cfg_.heartbeat_period_ms * 1'000'000LL;
         auto halt = [&](SyncState state) {
             inhibit(state);
-            transmit(base_id_, make_400(2, next_sys_seq(), 0, active_ver_, session_, 0));
+            transmit(
+                base_id_,
+                make_400(cfg_.estop ? 2U : 0U, next_sys_seq(), 0, active_ver_, session_, 0));
             last_hb_ns_ = now_ns;
         };
         if (cfg_.estop) {
@@ -1133,6 +1138,28 @@ private:
         return now - received >= static_cast<std::int64_t>(ms) * 1'000'000;
     }
 
+    std::uint8_t di_group_period() const noexcept {
+        std::uint8_t period = 0;
+        for (std::size_t i = 0; i < kPinCount; ++i) {
+            const auto p = di_period_[i];
+            if (pin_modes_[i] == PinMode::kInput && p != 0 && (period == 0 || p < period))
+                period = p;
+        }
+        return period;
+    }
+
+    std::uint8_t adc_group_period(std::size_t group) const noexcept {
+        std::uint8_t period = 0;
+        const auto begin = 3U * group;
+        const auto end = std::min(begin + 3U, kAdcCount);
+        for (std::size_t ch = begin; ch < end; ++ch) {
+            const auto p = adc_period_[ch];
+            if (p != 0 && (period == 0 || p < period))
+                period = p;
+        }
+        return period;
+    }
+
     bool arm_requested() const { return cfg_.arm_after_commit && !require_rearm_ && !cfg_.estop; }
     std::uint8_t effective_pwm_mask() const {
         return arm_requested() ? static_cast<std::uint8_t>(pwm_allow_mask_ & pwm_valid_) : 0;
@@ -1148,6 +1175,7 @@ private:
             sample.store(0xffff, std::memory_order_relaxed);
     }
     void clear_feedback() {
+        edge_overflow_baseline_ = edge_overflows_.load(std::memory_order_relaxed);
         invalidate_inputs();
         pending_di_ = {};
         levels_.discard();
@@ -1222,7 +1250,7 @@ private:
             error_resources_[error_bit_index(ErrorCode::kBusFault)] = 0xFF;
         }
         if ((online && last_sys_status_.event_lost())
-            || edge_overflows_.load(std::memory_order_relaxed) > 0) {
+            || edge_overflows_.load(std::memory_order_relaxed) != edge_overflow_baseline_) {
             next_mask |= static_cast<std::uint32_t>(ErrorCode::kEventLost);
             error_details_[error_bit_index(ErrorCode::kEventLost)] = diag_.event_drop_count;
             error_resources_[error_bit_index(ErrorCode::kEventLost)] = 0xFF;
@@ -1581,6 +1609,7 @@ private:
     Queue<std::uint64_t, 128> edges_;
     Queue<Packet> uart_tx_, queries_;
     std::atomic<std::uint64_t> edge_overflows_{0};
+    std::uint64_t edge_overflow_baseline_{0};
 
     std::uint32_t inflight_can_id_{0};
     std::array<std::byte, 8> inflight_payload_{};

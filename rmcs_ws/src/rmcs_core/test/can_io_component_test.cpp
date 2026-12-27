@@ -3,9 +3,12 @@
 #include "hardware/device/can_io_board.hpp"
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
+#include <span>
 
 namespace {
 using Board = rmcs_core::hardware::device::CanIoBoard;
@@ -155,9 +158,157 @@ private:
     std::shared_ptr<Command> command;
     Board board;
 };
+
+// Direct-API protocol simulator for frame/group semantics that need no Executor.
+struct DirectSim {
+    std::array<std::byte, 8> frame{};
+    Board board;
+    std::int64_t now = 1'000'000'000LL;
+    int ms = 0;
+    bool send_408 = true, send_40a = true, send_40c_g1 = true;
+    bool sim_enabled = false;
+    int offline_400_count = 0, offline_400_estop_flags = 0, estop_400_count = 0;
+    std::int64_t last_408_time{}, last_40a_time{}, last_40c_time{};
+
+    explicit DirectSim(const Board::Config& cfg) : board(cfg) {}
+
+    void feed(std::uint32_t id, std::initializer_list<int> values) {
+        std::array<std::byte, 8> bytes{};
+        std::size_t i = 0;
+        for (const int v : values) {
+            if (i < 8)
+                bytes[i++] = static_cast<std::byte>(v);
+        }
+        board.store_status(id, bytes, now);
+    }
+
+    void tick(int count_ms) {
+        for (int i = 0; i < count_ms; ++i) {
+            now += 1'000'000LL;
+            ++ms;
+            board.update_status(now);
+            board.step_tx(now, [this](std::uint32_t id, std::span<const std::byte> d) {
+                auto u8 = [&](std::size_t k) { return std::to_integer<int>(d[k]); };
+                const int sl = static_cast<int>(board.session() & 0xFFU);
+                const int sh = static_cast<int>((board.session() >> 8U) & 0xFFU);
+                const auto base = board.base_can_id();
+                if (id == base) {
+                    const int flags = u8(0), op = u8(2);
+                    if (flags & 2)
+                        ++estop_400_count;
+                    if (!send_408) {
+                        ++offline_400_count;
+                        if (flags & 2)
+                            ++offline_400_estop_flags;
+                    }
+                    if (op == 0 || op == 1 || op == 6)
+                        sim_enabled = (flags & 1) != 0;
+                    else if (op == 2)
+                        sim_enabled = false;
+                    if ((op >= 1 && op <= 3) || op == 6) {
+                        const int ack_op = op == 6 ? 0x86 : 0x80 + op;
+                        feed(base + 9, {ack_op, u8(1), 255, u8(3), 0, 0, sl, sh});
+                    }
+                } else if (id == base + 1) {
+                    feed(base + 9, {u8(0), u8(1), u8(2), u8(3), 0, 0, sl, sh});
+                }
+            });
+            if (send_408 && ms % 20 == 0) {
+                const int s = static_cast<int>(board.session());
+                feed(board.base_can_id() + 8,
+                     {sim_enabled ? 7 : 3, ms & 255, ms & 255, board.active_ver(), s & 255,
+                      (s >> 8) & 255, 0, 72});
+                last_408_time = now;
+            }
+            if (send_40a && ms % 5 == 0) {
+                feed(board.base_can_id() + 10,
+                     {0, 0, 0, 6, 0, 6, ms & 255, board.active_ver()});
+                last_40a_time = now;
+            }
+            if (send_40c_g1 && ms % 10 == 0) {
+                feed(board.base_can_id() + 12,
+                     {1, ms & 255, 0x6F, 0, 0xDE, 0, 0x4D, 1});
+                last_40c_time = now;
+            }
+        }
+    }
+};
+
+void run_protocol_semantics() {
+    Board::Config cfg;
+    cfg.feedback_timeout_ms = 60;
+    DirectSim sim(cfg);
+    auto& b = sim.board;
+
+    check(b.request_digital_input(Pin::kPb14, {.period_ms = 5}), "DI1 request failed");
+    check(b.request_digital_input(Pin::kPb15, {.period_ms = 200}), "DI2 request failed");
+    check(b.request_adc(Pin::kPa3, 10), "ADC3 request failed");
+    check(b.request_adc(Pin::kPa4, 200), "ADC4 request failed");
+
+    sim.tick(100);
+    sim.tick(50);
+    check(b.sync_state() == Board::SyncState::kReady, "protocol sim did not reach READY");
+    check((b.digital_inputs().valid & 0x0600U) == 0x0600U, "initial DI valid mask wrong");
+    check(b.adc_read(Pin::kPa3) == 111 && b.adc_read(Pin::kPa4) == 222, "initial ADC values wrong");
+
+    // 40A is one shared snapshot at the group's minimum period (5 ms), not per-pin 200 ms.
+    sim.send_40a = false;
+    sim.tick(50);
+    check(sim.now - sim.last_40a_time < 60'000'000LL, "DI freshness test alignment");
+    check((b.digital_inputs().valid & 0x0600U) == 0x0600U, "DI expired too early");
+    while (sim.now - sim.last_40a_time < 65'000'000LL)
+        sim.tick(1);
+    check((b.digital_inputs().valid & 0x0600U) == 0, "40A group timeout must expire all DI pins");
+    sim.send_40a = true;
+    sim.tick(20);
+    check((b.digital_inputs().valid & 0x0600U) == 0x0600U, "DI did not recover with 40A");
+
+    // 40C group 1 covers IN3/IN4/IN5 and is transmitted at its minimum nonzero period (10 ms).
+    sim.send_40c_g1 = false;
+    sim.tick(50);
+    check(sim.now - sim.last_40c_time < 60'000'000LL, "ADC freshness test alignment");
+    check(b.adc_read(Pin::kPa4) == 222, "ADC expired too early");
+    while (sim.now - sim.last_40c_time < 65'000'000LL)
+        sim.tick(1);
+    check(b.adc_read(Pin::kPa3) == 0xFFFFU && b.adc_read(Pin::kPa4) == 0xFFFFU,
+          "40C group timeout must expire all channels in group");
+    sim.send_40c_g1 = true;
+    sim.tick(20);
+    check(b.adc_read(Pin::kPa3) == 111 && b.adc_read(Pin::kPa4) == 222,
+          "ADC did not recover with 40C group 1");
+
+    // Local 40B queue overflow raises kEventLost once, and clears after a fresh session.
+    for (int j = 0; j < 140; ++j)
+        sim.feed(b.base_can_id() + 11, {9, 1, j & 255, b.active_ver(), 0, 0, 0, 0});
+    b.update_status(sim.now);
+    const auto event_lost_bit = static_cast<std::uint32_t>(Board::ErrorCode::kEventLost);
+    check(b.edge_overflows() > 0 && (b.error_mask() & event_lost_bit) != 0,
+          "40B queue overflow did not raise kEventLost");
+    b.reconfigure();
+    sim.tick(300);
+    check(b.sync_state() == Board::SyncState::kReady, "board did not recover after reconfigure");
+    check((b.error_mask() & event_lost_bit) == 0, "stale local overflow stayed active after session reset");
+
+    // Non-estop offline halt must send a disabled heartbeat (flags=0), not emergency-stop flags.
+    sim.send_408 = false;
+    sim.tick(340);
+    check(sim.offline_400_count > 0 && sim.offline_400_estop_flags == 0,
+          "non-estop offline halt asserted emergency-stop flag");
+    sim.send_408 = true;
+    sim.tick(350);
+    check(b.sync_state() == Board::SyncState::kReady, "board did not reconnect after offline halt");
+
+    // Explicit estop must set flags bit1.
+    b.set_estop(true);
+    sim.tick(15);
+    check(sim.estop_400_count > 0, "explicit estop did not send emergency-stop heartbeat flag");
+
+    std::puts("CanIoBoard protocol semantics checks passed.");
+}
 } // namespace
 
 int main(int argc, char** argv) {
+    run_protocol_semantics();
     rclcpp::init(argc, argv);
     rclcpp::executors::SingleThreadedExecutor ros;
     rmcs_executor::Executor executor("io_test", ros);
